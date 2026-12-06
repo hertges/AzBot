@@ -20,7 +20,7 @@ from .state import CancelledError, set_unzip_multi, get_unzip_multi, \
 from .core import app
 from .utils import (new_task_id, throttled_edit, fmtsz, guarded, esc,
                     autoclean_if_enabled, zip_dir, parse_payload, progress_line,
-                    smooth_speed, file_anchor, file_md5, zip_tail_ok)
+                    smooth_speed, file_anchor, file_md5, zip_tail_ok, done_kb as mk_kb)
 from .handlers_core import Authorized, cancel_kb, _gdrive_file_id
 from .handlers_drive import FOLDER_MIME
 # v15 bug: `drive` was referenced by /zipm but never imported → NameError
@@ -695,7 +695,7 @@ def _finish_unzip(client, chat_id, msg_id, task_id, src_path, task_dir, reply_to
             kb = None
             if drive_ids:
                 last_id = drive_ids[-1]
-                kb = InlineKeyboardMarkup([[
+                kb = mk_kb({"id": last_id}, [[
                     InlineKeyboardButton("📥 Send to Telegram", callback_data=f"qsnd:{last_id}"),
                     InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{last_id}"),
                 ], [
@@ -1207,7 +1207,7 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
             kb = None
             if info:
                 summary += f"\n{info['link']}"
-                kb = InlineKeyboardMarkup([[
+                kb = mk_kb(info, [[
                     InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{info['id']}"),
                     InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{info['id']}"),
                 ]])

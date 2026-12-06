@@ -372,13 +372,52 @@ def rename_file(file_id, new_name, account=None):
         logger.info(f"Drive file {file_id} renamed to '{new_name}'")
         return True
 
+def is_public(info):
+    """True when a get_file() result is shared 'anyone with the link'."""
+    return any(p.get("type") == "anyone" for p in (info or {}).get("permissions") or [])
+
+
+def make_public_file(file_id, public=True, account=None):
+    """Toggle link sharing on a Drive file/folder — the 🌐/🔒 button.
+
+    public=True  → create the anyone/reader permission (idempotent; Drive
+                   answers 200 with the existing one if already shared).
+    public=False → drop every anyone/domain permission, so only the owner,
+                   explicitly shared people, and the bot's account can open it.
+    Returns the resulting state (True public / False private) or None on failure.
+    """
+    with _api_lock:
+        srv = get_service(account)
+        if not srv:
+            return None
+        try:
+            if public:
+                srv.permissions().create(fileId=file_id,
+                                         body={"role": "reader", "type": "anyone"}).execute()
+                logger.info(f"Drive file {file_id} is now public")
+                return True
+            perms = srv.permissions().list(
+                fileId=file_id, fields="permissions(id,type)").execute().get("permissions", [])
+            for p in perms:
+                if p.get("type") in ("anyone", "domain"):
+                    srv.permissions().delete(fileId=file_id, permissionId=p["id"]).execute()
+            logger.info(f"Drive file {file_id} is now private")
+            return False
+        except Exception as e:
+            logger.warning(f"Drive sharing toggle failed for {file_id}: {e}")
+            return None
+
+
 def get_file(file_id, account=None):
     with _api_lock:
         srv = get_service(account)
         if not srv:
             return None
         try:
-            return srv.files().get(fileId=file_id, fields="id, name, size, webViewLink, mimeType").execute()
+            return srv.files().get(
+                fileId=file_id,
+                fields="id, name, size, webViewLink, mimeType, permissions(id,type)",
+            ).execute()
         except Exception as e:
             logger.warning(f"Drive get_file failed for {file_id}: {e}")
             return None

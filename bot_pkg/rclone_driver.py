@@ -124,4 +124,4 @@ def upload_file_full(fpath, remote, progress_cb=None, task_id=None, rename=None,
         logger.debug(f"rclone link skipped for {dest_spec}: {e}")
 
     logger.info(f"Rclone[{remote}] uploaded {fpath} -> {dest_spec}")
-    return {"id": dest_spec, "link": link}
+    return {"id": dest_spec, "link": link, "api": "rclone"}
