@@ -8,7 +8,7 @@ from . import config, state, engine, uploader, drive, log
 from .core import app
 from .utils import (new_task_id, throttled_edit, fmtsz, fix_unknown_ext, cancel_kb, bar,
                     smooth_speed, autoclean_if_enabled, guarded, safe_edit, esc, fmt_time,
-                    file_anchor)
+                    file_anchor, done_kb as mk_kb)
 from .dispatcher import LiveDispatcher
 
 logger = log.get(__name__)
@@ -114,7 +114,8 @@ HELP = {
            "<code>/gallery &lt;url&gt; -- --range 1-5 --verbose</code>\n"
            "<code>/zipl</code> · <code>/zipm</code> · <code>/unzip</code> · "
            "<code>/unzipm</code> · <code>/unzipmulti</code> — see the 🗃 Zip section\n\n"
-           "<code>/drive</code> — browse Drive: get links, send files here, rename/delete, new folders • <code>/drivesearch &lt;q&gt;</code>\n\n"
+           "<code>/drive</code> — browse Drive: get links, send files here, rename/delete, "
+           "make public 🔓 / private 🔒, new folders • <code>/drivesearch &lt;q&gt;</code>\n\n"
            "Magnet links are auto-detected in plain messages too. Reply to any file or link instead of typing a URL."),
     "ig": ("📷 <b>Instagram</b>\n\n"
            "<code>&lt;post/reel url&gt;</code> — just paste it, leeched like any other link "
@@ -1062,7 +1063,7 @@ def run_telegram_media_job(client, chat_id, msg_id, media_msg, task_id, reply_to
             info = drive.upload_file_full(fpath, task_id=task_id, rename=rename, folder=folder, chat_id=chat_id)
             if info:
                 links.append(info["link"])
-                file_kb = InlineKeyboardMarkup([[
+                file_kb = mk_kb(info, [[
                     InlineKeyboardButton("✏️ Rename", callback_data=f"qren:{info['id']}"),
                     InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{info['id']}"),
                 ]])
@@ -1304,7 +1305,7 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                                                folder=folder, chat_id=chat_id)
                 if info:
                     link = info["link"]
-                    done_kb = InlineKeyboardMarkup([[
+                    done_kb = mk_kb(info, [[
                         InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{info['id']}"),
                         InlineKeyboardButton("📥 Send to Telegram", callback_data=f"qsnd:{info['id']}"),
                     ], [
@@ -1615,7 +1616,7 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                     dinfo = drive.upload_file_full(zpath, task_id=task_id, rename=rename, folder=folder, chat_id=chat_id)
                     if dinfo:
                         links.append(dinfo["link"])
-                        file_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{dinfo['id']}")]])
+                        file_kb = mk_kb(dinfo, [[InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{dinfo['id']}")]])
                 else:
                     throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", markup=cancel_kb(task_id), force=True)
                     uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
@@ -1762,7 +1763,7 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                                            folder=folder, chat_id=chat_id)
             if dinfo:
                 links.append(dinfo["link"])
-                file_kb = InlineKeyboardMarkup([[
+                file_kb = mk_kb(dinfo, [[
                     InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{dinfo['id']}"),
                     InlineKeyboardButton("📥 Send to Telegram", callback_data=f"qsnd:{dinfo['id']}"),
                 ], [

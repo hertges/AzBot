@@ -5,7 +5,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, drive, state, log, uploader
 from .core import app
-from .utils import fmtsz, guarded, safe_edit, esc, new_task_id, throttled_edit, cancel_kb, file_anchor
+from .utils import fmtsz, guarded, safe_edit, esc, new_task_id, throttled_edit, cancel_kb, file_anchor, share_btn
 from .handlers_core import Authorized
 
 logger = log.get(__name__)
@@ -261,6 +261,10 @@ def _item_view(f, item_id, listing=None):
         InlineKeyboardButton("✏️ Rename", callback_data=f"drvren:{item_id}"),
         InlineKeyboardButton("🗑 Delete", callback_data=f"drvdel:{item_id}"),
     ])
+    # sharing state comes back with the file (permissions field), so the
+    # toggle shows the CURRENT state and flips it — same button as on the
+    # mirror-completion cards, so both paths behave identically.
+    rows.append(share_btn({"id": item_id}, public=drive.is_public(f)))
     if is_folder:
         # browse straight into this folder from the detail card
         rows.append([InlineKeyboardButton("📂 Open folder", callback_data=f"drvgointo:{item_id}"),
@@ -269,6 +273,8 @@ def _item_view(f, item_id, listing=None):
         rows.append([InlineKeyboardButton("🔗 Open in Drive", url=f.get("webViewLink", "https://drive.google.com")),
                      InlineKeyboardButton("⬅️ Back", callback_data="drvback")])
     text = (f"{icon} <b>{name}</b>\n📦 {size}"
+            + ("\n🌐 public — anyone with the link" if not is_folder and drive.is_public(f)
+               else "\n🔒 private — link-only" if not is_folder else "")
             + (f"\n📂 {folder_info}" if is_folder and folder_info else "")
             + ("\n📁 folder" if is_folder else ""))
     return text, InlineKeyboardMarkup(rows)
@@ -487,6 +493,32 @@ def cb_quick_delete(client, cq):
     state.invalidate_listing(cq.message.chat.id)
     safe_edit(cq, "🗑 Deleted." if ok else "❌ Failed to delete — it may already be gone.")
     cq.answer()
+
+
+@app.on_callback_query(filters.regex(r"^qpub:"))
+@guarded
+def cb_quick_public(client, cq):
+    """🌐/🔒 toggle on any completion card — works from mirror, gallery,
+    zip, unzip and drive-browse cards alike (they all carry file ids)."""
+    _, action, file_id = cq.data.split(":", 2)
+    public = action == "on"
+    res = drive.make_public_file(file_id, public=public, account=_acct(cq.message.chat.id))
+    if res is None:
+        return cq.answer("❌ Couldn't change sharing — check Drive access.", show_alert=True)
+    state.invalidate_listing(cq.message.chat.id)   # keep the browser honest
+    try:
+        # Rebuild from the card's CURRENT keyboard and swap only the toggle
+        # row — editing with a bare markup would wipe Get-link/Rename/Delete.
+        old = getattr(cq.message, "reply_markup", None)
+        rows = [list(r) for r in getattr(old, "inline_keyboard", []) or []]
+        rows = [r for r in rows
+                if not (r and str(getattr(r[0], "callback_data", "")).startswith("qpub:"))]
+        rows.append(share_btn({"id": file_id}, public=res))
+        app.edit_message_reply_markup(cq.message.chat.id, cq.message.id,
+                                      reply_markup=InlineKeyboardMarkup(rows))
+    except Exception as e:   # cosmetic only — the state change already landed
+        logger.warning(f"qpub markup refresh failed: {e}")
+    cq.answer(f"🌐 Public — anyone with the link" if res else "🔒 Private — link-only access revoked")
 
 
 @app.on_callback_query(filters.regex(r"^qlink:"))
