@@ -54,6 +54,27 @@ def parse_payload(raw):
 def cancel_kb(task_id):
     return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop", callback_data=f"cancel:{task_id}")]])
 
+
+def share_btn(info, public=True):
+    """🌐/🔒 toggle button for a finished Drive upload. Label carries the
+    CURRENT state and the tap switches to the other one, so no API call is
+    needed at render time. Rclone remotes have no Drive permissions API →
+    no button. Kept as a flat helper because pyrogram 2.0.106 exposes no
+    public reply_markup setter (App.edit_message_reply_markup does not
+    exist), so every completion card assembles its markup when it renders.
+    """
+    if not info or info.get("api") == "rclone":
+        return []
+    icon, action = ("🔒 Make private", "off") if public else ("🌐 Make public", "on")
+    return [InlineKeyboardButton(icon, callback_data=f"qpub:{action}:{info['id']}")]
+
+
+def done_kb(info, rows=(), public=True):
+    """Completion-card markup: the caller's action rows + the 🌐/🔒 toggle."""
+    btn = share_btn(info, public)
+    return InlineKeyboardMarkup([list(r) for r in rows] + ([btn] if btn else []))
+
+
 def safe_edit(client_or_query, *args, **kwargs):
     """Like edit_message_text, but treats MESSAGE_NOT_MODIFIED as success —
     it only means the content you wanted is already on screen, which isn't

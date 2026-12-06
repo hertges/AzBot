@@ -5,7 +5,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, state, drive, uploader, log
 from .core import app
-from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, autoclean_if_enabled, guarded, esc, split_dash_args, file_anchor
+from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, autoclean_if_enabled, guarded, esc, split_dash_args, file_anchor, done_kb as mk_kb
 from .dispatcher import LiveDispatcher
 from .handlers_core import Authorized, cancel_kb
 
@@ -294,7 +294,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                                                   folder=folder, chat_id=chat_id)
                     if info:
                         link = info["link"]
-                        done_kb = InlineKeyboardMarkup([[
+                        done_kb = mk_kb(info, [[
                             InlineKeyboardButton("✏️ Rename", callback_data=f"qren:{info['id']}"),
                             InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{info['id']}"),
                         ]])
