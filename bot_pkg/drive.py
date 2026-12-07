@@ -221,15 +221,16 @@ _UPLOAD_SEMA = threading.Semaphore(max(1, config.DRIVE_UPLOAD_CONCURRENCY))
 
 
 def upload_file(fpath, progress_cb=None, task_id=None, rename=None, folder=None,
-                chat_id=None, account=None):
+                chat_id=None, account=None, make_public=False):
     """Uploads fpath; returns webViewLink or None (see upload_file_full)."""
     info = upload_file_full(fpath, progress_cb=progress_cb, task_id=task_id,
-                            rename=rename, folder=folder, chat_id=chat_id, account=account)
+                            rename=rename, folder=folder, chat_id=chat_id,
+                            account=account, make_public=make_public)
     return info["link"] if info else None
 
 
 def upload_file_full(fpath, progress_cb=None, task_id=None, rename=None,
-                     folder=None, chat_id=None, account=None, make_public=True):
+                     folder=None, chat_id=None, account=None, make_public=False):
     """Serialized wrapper: DRIVE_UPLOAD_CONCURRENCY uploads at a time, with
     automatic retries on transport-level failures (httplib2's
     'Redirected but the response is missing a Location: header' glitch,
@@ -266,8 +267,12 @@ def upload_file_full(fpath, progress_cb=None, task_id=None, rename=None,
     raise last
 
 
+# Uploads land PRIVATE: no permissions row is created, so the file is readable
+# only by the Drive account itself until someone taps 🌐 Make public on the
+# result card. A link-only file shouldn't be world-readable just because it
+# exists.
 def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
-                           folder=None, chat_id=None, account=None, make_public=True):
+                           folder=None, chat_id=None, account=None, make_public=False):
     """Uploads fpath to the chat's chosen Drive account.
 
     rename  — final file NAME; extension is preserved from fpath unless the

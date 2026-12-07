@@ -298,11 +298,12 @@ Rename the folder with `DATA_DRIVE_FOLDER=…`.
   never offered for deletion. Files sent to Drive via `/m`/`/zm` also get
   Rename/Delete/🔒 buttons right on the completion message. `/drivesearch
   <query>` — search by name across the whole Drive.
-- **🔒 Sharing (public / private)** — every Drive result carries one toggle
-  button: it reads "🔒 Make private" when the file is link-shared (uploads
-  are public by default, so this is the usual case) and "🌐 Make public"
-  when it is not. Same button on the `/drive` file card, which also prints
-  the current state ("🌐 public — anyone with the link" / "🔒 private —
+- **🔒 Sharing (public / private)** — uploads land **private**: no Drive
+  permission is created, so the link works only for the Drive account itself
+  until you publish it. Every Drive result carries one toggle button —
+  "🌐 Make public" on a fresh upload, "🔒 Make private" once it is
+  link-shared. Same button on the `/drive` file card, which also prints the
+  current state ("🌐 public — anyone with the link" / "🔒 private —
   link-only"). Making a file private removes every `anyone`/`domain`
   permission — the link stops working for everyone except you and whoever
   you shared it with directly. Applies to `/m`, `/zm`, `/gm`, `/um`,

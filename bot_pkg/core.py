@@ -193,11 +193,16 @@ def start():
         logger.warning(f"drive overrides load skipped: {e}")
     from . import (handlers_core, handlers_admin, handlers_shell, handlers_subproc,
                    handlers_instagram, handlers_drive, handlers_zip,
-                   handlers_driveauth, handlers_fallback,
-                   handlers_pixeldrain, handlers_uploadam,
-                   handlers_directdownload, ig_webhook, ig_token)  # noqa: F401
+                   handlers_driveauth, handlers_pixeldrain, handlers_uploadam,
+                   handlers_directdownload, ig_webhook, ig_token,
+                   handlers_fallback)  # noqa: F401
+    # handlers_fallback MUST be imported last: it owns the catch-all
+    # `^/\w+` "unknown command" reply, and Pyrogram stops at the first
+    # matching handler in a group. Imported before the plugins, it ate
+    # /px and /ua (and /igtoken, /directdownload) — the command existed and
+    # answered with "Unknown command". Keep it at the end of this tuple.
     logger.info("handlers registered: core, admin+shell, subproc, instagram+zip, drive+auth, "
-                "fallback, pixeldrain, uploadam, ig-dm")
+                "pixeldrain, uploadam, ig-dm, fallback")
     # Instagram DM webhook — a no-op unless IG_WEBHOOK_PORT and the IG_* creds
     # are set, so an unconfigured deploy opens no extra socket.
     try:

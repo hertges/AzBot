@@ -55,7 +55,7 @@ def cancel_kb(task_id):
     return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop", callback_data=f"cancel:{task_id}")]])
 
 
-def share_btn(info, public=True):
+def share_btn(info, public=False):
     """🌐/🔒 toggle button for a finished Drive upload. Label carries the
     CURRENT state and the tap switches to the other one, so no API call is
     needed at render time. Rclone remotes have no Drive permissions API →
@@ -69,7 +69,7 @@ def share_btn(info, public=True):
     return [InlineKeyboardButton(icon, callback_data=f"qpub:{action}:{info['id']}")]
 
 
-def done_kb(info, rows=(), public=True):
+def done_kb(info, rows=(), public=False):
     """Completion-card markup: the caller's action rows + the 🌐/🔒 toggle."""
     btn = share_btn(info, public)
     return InlineKeyboardMarkup([list(r) for r in rows] + ([btn] if btn else []))
