@@ -8,14 +8,17 @@ from .handlers_core import Authorized, AdminOnly
 logger = log.get(__name__)
 
 KNOWN_COMMANDS = [
-    "start", "help", "m", "l", "zm", "zl", "yt", "y", "ytdl", "ytdlleech", "yl", "ym", "ytm", "ytl",
-    "ig", "igm", "igl", "igindex", "igindexes",
+    "start", "help", "id", "whoami", "m", "l", "zm", "zl", "yt", "y", "ytdl", "ytdlleech", "yl", "ym", "ytm", "ytl",
+    "ig", "igm", "igl", "igindex", "igindexes", "directdownload", "ddownload",
     "torrent", "gallery", "clone",
     "zipl", "zipm", "unzip", "unzipl", "unzipm", "unzipmulti",
     "gallery", "g", "galleryl", "gm", "gallerym", "galleryz", "galleryzm",
     "clone", "clonem",
-    "cookie", "settings", "drive", "drivesearch", "drivelist", "driveaccounts",
+    "px", "ua", "ualist",
+    "cookie", "settings", "setname", "drive", "drivesearch", "drivelist",
+    "driveaccounts", "drivelogin", "addaccount",
     "stats", "clean", "cancel", "cancelall", "ca", "sh", "shell", "shc", "shexit", "shq",
+    "igtoken", "tokenup", "tokenpaste", "rclone", "gdmlinks",
     "allow", "ban",
 ]
 ADMIN_COMMANDS = ["allow", "ban", "cancelall", "ca",

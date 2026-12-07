@@ -28,6 +28,10 @@ def _admin_gate(_, __, message: Message):
 AdminOnly = filters.create(_admin_gate)
 
 
+def _is_admin(user):
+    return bool(user) and str(user.id) == config.ADMIN_ID
+
+
 def _not_command(_, __, message: Message):
     return not (message.text or "").startswith("/")
 
@@ -47,7 +51,19 @@ def _host_of(url):
 @app.on_message(filters.command("start") & filters.private)
 @guarded
 def cmd_start(client, message):
-    render_help(message.chat.id)
+    render_help(message.chat.id, is_admin=_is_admin(message.from_user))
+
+
+@app.on_message(filters.command(["id", "whoami"]))
+@guarded
+def cmd_id(client, message):
+    # Public on purpose: it's how a not-yet-allowed user tells the admin
+    # their id, so it must answer before Authorized kicks in.
+    u = message.from_user
+    message.reply_text(
+        f"🆔 Your id: <code>{u.id}</code>\n"
+        f"This chat: <code>{message.chat.id}</code>\n"
+        f"Access: <b>{'✅ allowed' if state.is_authorized(u.id) else '🚫 not allowed yet'}</b>")
 
 
 @app.on_message(filters.command("help"))
@@ -60,16 +76,23 @@ def cmd_help(client, message):
     # replying to something already in the topic is the only way to land
     # there).
     reply_to = message.id if message.chat.type != enums.ChatType.PRIVATE else None
-    render_help(message.chat.id, reply_to=reply_to)
+    render_help(message.chat.id, reply_to=reply_to, is_admin=_is_admin(message.from_user))
 
 
-def render_help(chat_id, msg_id=None, reply_to=None):
+def render_help(chat_id, msg_id=None, reply_to=None, is_admin=None):
+    # The 🔧 Admin panel is only worth a slot for the admin — for everybody
+    # else it was a section of commands they'd only ever get "🔒 admin-only"
+    # for. is_admin=None (a call site without a user context) keeps it.
+    show_admin = is_admin is not False
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("⬇️ Downloads", callback_data="help:dl"),
          InlineKeyboardButton("🗃 Zip & Unpack", callback_data="help:zip")],
         [InlineKeyboardButton("📷 Instagram", callback_data="help:ig"),
          InlineKeyboardButton("🍪 Cookies", callback_data="help:cookies")],
-        [InlineKeyboardButton("ℹ️ Tips & Features", callback_data="help:misc"),
+        [InlineKeyboardButton("🗂 Files & Settings", callback_data="help:files"),
+         InlineKeyboardButton("ℹ️ Tips & Features", callback_data="help:misc")],
+        [InlineKeyboardButton("👑 My account", callback_data="help:account")] if not show_admin else
+        [InlineKeyboardButton("👑 My account", callback_data="help:account"),
          InlineKeyboardButton("🔧 Admin", callback_data="help:admin")],
         [InlineKeyboardButton("⚙️ Open Settings", callback_data="settingsback"),
          InlineKeyboardButton("☁️ Open Drive", callback_data="drvrefresh")],
@@ -167,6 +190,37 @@ HELP = {
                 "<code>/cookie</code> — list profiles\n<code>/cookie &lt;name&gt;</code> — switch active profile\n"
                 "Reply to a Netscape-format <code>cookies.txt</code> with <code>/cookie &lt;name&gt;</code> to add one.\n\n"
                 "Needed for private Instagram accounts, stories/highlights, age-gated videos."),
+    "files": ("🗂 <b>Upload targets &amp; chat settings</b>\n\n"
+              "<code>/px</code> — reply to a file: upload it to pixeldrain and get a "
+              "public download link back (rotates through every "
+              "<code>PIXELDRAIN_API_KEYS</code> account)\n"
+              "<code>/ua &lt;url&gt;</code> — upload.am fetches the link into your cloud, "
+              "no local disk used\n"
+              "<code>/ualist</code> — newest files on upload.am "
+              "(<code>/ua del &lt;id&gt;</code> deletes one)\n\n"
+              "<code>/settings</code> — per-chat switches: auto-clean, media albums, "
+              "send as document, Drive account, cloud target (Drive / rclone remote), "
+              "cookies\n"
+              "<code>/setname</code> — auto-rename rules applied to downloads\n"
+              "<code>/stats</code> — disk, RAM, crypto mode, active jobs\n"
+              "<code>/cancel &lt;id&gt;</code> or the 🛑 button — stop a job\n\n"
+              "<b>Instagram DMs</b> — <code>/directdownload</code> connects an Instagram "
+              "account to this chat; after that, DM any post, carousel, reel, story or "
+              "highlight link to the bot's Instagram account and the files arrive here. "
+              "No password is ever asked for; the screen shows the token's remaining life."),
+    "account": ("👑 <b>Your account</b>\n\n"
+                "<code>/start</code> — this screen\n"
+                "<code>/settings</code> — everything you can switch per chat: auto-clean, "
+                "media albums, send as document, Drive account, cloud target, cookies\n"
+                "<code>/setname</code> — auto-rename rules for your downloads\n"
+                "<code>/cookie</code> — saved logins for age-gated / private sites\n"
+                "<code>/driveaccounts</code> — which Google Drive accounts exist; "
+                "<code>/drivelogin</code> (admin) adds one\n"
+                "<code>/stats</code> — disk, RAM, active jobs in this chat\n"
+                "<code>/cancel &lt;id&gt;</code> or the 🛑 button on any job — stop it\n\n"
+                "<i>Access</i> — if someone else needs the bot, the admin runs "
+                "<code>/allow &lt;their id&gt;</code>. You can always get your own id by "
+                "typing <code>/id</code>."),
     "admin": ("🔧 <b>Admin</b>\n\n"
               "<code>/stats</code> — disk, RAM, active jobs\n<code>/clean</code> — purge stale temp files\n"
               "<code>/cancel &lt;id&gt;</code> / 🛑 button — stop a job\n<code>/cancelall</code> — stop everything\n"

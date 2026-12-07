@@ -332,10 +332,24 @@ Rename the folder with `DATA_DRIVE_FOLDER=…`.
   set `ADMIN_ID` to an account you trust, and don't expose the bot token
   or `.env` to anyone else.
 - `/help` — the sectioned help screen. Buttons: ⬇️ Downloads · 🗃 Zip & Unpack
-  · 📷 Instagram · 🍪 Cookies · ℹ️ Tips & Features · 🔧 Admin, plus ⚙️ Open
-  Settings and ☁️ Open Drive. `/directdownload` is described inside the
-  Downloads section rather than getting its own button. Works in groups and
-  forum topics; `/start` opens the same screen but is private-chat-only.
+  · 📷 Instagram · 🍪 Cookies · 🗂 Files & Settings · ℹ️ Tips & Features ·
+  👑 My account, plus ⚙️ Open Settings and ☁️ Open Drive. 🔧 Admin appears
+  only for the admin's own account — the rest of the users were being shown
+  a page of commands that answer "🔒 admin-only". Works in groups and forum
+  topics; `/start` opens the same screen but is private-chat-only.
+- `/id` (alias `/whoami`) — public, no access needed: prints your user id,
+  the chat id and whether you're allowed. It exists so a rejected user can
+  quote their id to the admin instead of guessing where to find it.
+- The Telegram **command menu** (the ☰ list) carries 26 everyday commands:
+  m, l, zl, zm, yt, torrent, gallery, clone, ig, igm, igindex,
+  directdownload, unzip, unzipm, unzipmulti, drive, drivesearch, px, ua,
+  ualist, cookie, settings, setname, stats, cancel, help. Menu descriptions
+  are one short line each, so they fit Telegram's list. Admin-only commands
+  are deliberately left out — a menu item that answers "admin-only" is a
+  missing feature from the user's side. `az_menu_test.py` fails if a menu
+  entry has no handler, if an admin-only command sneaks into the menu, if a
+  help button points at a missing section, or if `/help` documents a
+  command that doesn't exist.
 - `/allow <id>` / `/ban <id>` — admin: access control, if `ADMIN_ID` is set.
 - `/driveaccounts` / `/drivelist` / `/addaccount` / `/setname` — **admin**:
   add and manage extra Drive accounts from Telegram. `/drivelogin <name>` walks through

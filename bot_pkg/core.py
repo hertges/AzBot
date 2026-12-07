@@ -220,22 +220,38 @@ def start():
     from pyrogram.types import BotCommand
     async def _boot():
         await app.start()
+        # Menu = what the BOT list can't crowd out. Telegram shows a fixed
+        # menu, so the entries are the everyday commands users look for by
+        # name; admin-only ones are in `/help → 🔧 Admin` (and were invisible
+        # to ordinary users anyway, which made them look like missing
+        # features). Keep names canonical — /ytdl, /qbleech-style aliases
+        # still type fine, they just don't need a menu slot.
         try:
             await app.set_bot_commands([
-                BotCommand("l", "Leech link/file to Telegram"),
                 BotCommand("m", "Mirror link/file to Google Drive"),
-                BotCommand("zl", "Download & zip into one archive (Telegram)"),
-                BotCommand("zm", "Download & zip into one archive (Drive)"),
-                BotCommand("ig", "Archive Instagram profile/post/stories"),
-                BotCommand("igindex", "Manage saved Instagram archive indexes"),
-                BotCommand("unzip", "Extract archive (.zip/.rar/.7z) to chat"),
-                BotCommand("unzipm", "Extract archive directly to Drive"),
+                BotCommand("l", "Leech link/file to Telegram"),
+                BotCommand("zl", "Zip into one archive → Telegram"),
+                BotCommand("zm", "Zip into one archive → Drive"),
+                BotCommand("yt", "YouTube/site link with a quality picker"),
+                BotCommand("torrent", "Magnet / .torrent → aria2c"),
+                BotCommand("gallery", "gallery-dl: art/photo sites → chat"),
+                BotCommand("clone", "wget mirror a website → chat"),
+                BotCommand("ig", "Instagram profile/post/stories picker"),
+                BotCommand("igm", "Instagram archive → Drive"),
+                BotCommand("igindex", "Manage Instagram archive indexes"),
+                BotCommand("directdownload", "Instagram DM auto-forward setup"),
+                BotCommand("unzip", "Extract .zip/.rar/.7z → chat"),
+                BotCommand("unzipm", "Extract archive → Drive"),
                 BotCommand("unzipmulti", "Collect multi-part archive & extract"),
-                BotCommand("drive", "Browse & manage Google Drive files"),
+                BotCommand("drive", "Browse & manage Google Drive"),
                 BotCommand("drivesearch", "Search files in Google Drive"),
-                BotCommand("cookie", "Manage cookies.txt profiles"),
-                BotCommand("settings", "Toggle auto-clean, albums, document mode & Drive"),
-                BotCommand("stats", "Show disk, RAM, crypto & active jobs"),
+                BotCommand("px", "Reply to a file → pixeldrain public link"),
+                BotCommand("ua", "upload.am: fetch a link into your cloud"),
+                BotCommand("ualist", "Newest upload.am files"),
+                BotCommand("cookie", "Cookies.txt profiles (IG/age-gated)"),
+                BotCommand("settings", "Auto-clean, albums, document mode, Drive"),
+                BotCommand("setname", "Auto-rename rules for downloads"),
+                BotCommand("stats", "Disk, RAM, crypto & active jobs"),
                 BotCommand("cancel", "Stop a running job by ID"),
                 BotCommand("help", "Interactive command guide"),
             ])
