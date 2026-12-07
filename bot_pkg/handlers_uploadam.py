@@ -204,15 +204,28 @@ def cmd_ua(client, message):
 
     parts = message.text.split(maxsplit=1)
     url = parts[1].strip() if len(parts) > 1 else ""
-    if not url:
-        reply = message.reply_to_message
-        found = config.URL_RE.search((reply.text or reply.caption or "") if reply else "")
+    reply = message.reply_to_message
+    if not url and reply:
+        # upload.am only ever FETCHES a URL — there is no file-upload endpoint
+        # (POST /api/v1/remote-upload is the only ingest path), so a file that
+        # lives inside Telegram cannot be sent there at all. Say that instead
+        # of the generic "direct links only" line, which reads as a bug.
+        if reply.media or reply.document:
+            return message.reply_text(
+                "🚫 upload.am can only <b>fetch a URL</b> — it has no way to "
+                "receive a file that lives inside Telegram, so replying to a "
+                "video/file can't work.\n\n"
+                "<b>For a file you can't link to:</b>\n"
+                "• <code>/px</code> — reply to it and get a pixeldrain link\n"
+                "• <code>/m</code> — reply to it and send it to Drive\n"
+                "• <code>/l</code> — reply to it and get it back in chat")
+        found = config.URL_RE.search(reply.text or reply.caption or "")
         url = found.group(0).rstrip(").,]>\"'") if found else ""
     if not url.startswith(("http://", "https://")):
         return message.reply_text(
-            "🔗 <code>/ua &lt;direct file URL&gt;</code> — upload.am fetches it into your "
-            "account, so nothing is downloaded to this server.\n"
-            "Direct links only: the URL must start the download itself, not open a page.")
+            "🔗 <code>/ua &lt;direct file URL&gt;</code> — upload.am fetches the URL "
+            "into your account, so nothing is downloaded to this server.\n"
+            "The URL must start the download itself, not open a web page.")
 
     name_hint = os.path.basename(urlparse(url).path) or url
     status = message.reply_text(f"📤 Asking upload.am to fetch <code>{esc(name_hint[:60])}</code>…")

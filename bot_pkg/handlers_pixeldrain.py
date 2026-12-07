@@ -62,25 +62,41 @@ def _fallback_on():
     return (os.environ.get("PIXELDRAIN_FALLBACK", "1") or "1").strip() not in ("0", "false", "no")
 
 
+class _ProgressFile:
+    """File wrapper that reports progress AND exposes __len__ so requests sets
+    a real Content-Length. Passing a bare generator instead (with a manual
+    Content-Length header) makes requests ALSO switch to
+    Transfer-Encoding: chunked — both headers at once is undecodable, and
+    pixeldrain answers `error_reading_input`."""
+
+    def __init__(self, fh, size, cb):
+        self.fh, self.size, self.cb, self.sent = fh, size, cb, 0
+
+    def read(self, n=-1):
+        chunk = self.fh.read(n)
+        self.sent += len(chunk)
+        if self.cb and chunk:
+            self.cb(self.sent, self.size)
+        return chunk
+
+    def __len__(self):
+        return self.size
+
+    def close(self):
+        self.fh.close()
+
+
 def _put(path, key, progress):
     """PUT the raw file body. Returns parsed JSON on success, raises on failure."""
     name = os.path.basename(path)
     size = os.path.getsize(path)
-
-    def body():
-        sent = 0
-        with open(path, "rb") as f:
-            while True:
-                chunk = f.read(1 << 20)
-                if not chunk:
-                    return
-                sent += len(chunk)
-                if progress:
-                    progress(sent, size)
-                yield chunk
-
-    r = requests.put(f"{BASE}/file/{quote(name, safe='')}", data=body(), auth=("", key),
-                     headers={"Content-Length": str(size)}, timeout=(30, 300))
+    with open(path, "rb") as fh:
+        body = _ProgressFile(fh, size, progress)
+        try:
+            r = requests.put(f"{BASE}/file/{quote(name, safe='')}", data=body,
+                             auth=("", key), timeout=(30, 300))
+        except (requests.RequestException, OSError) as e:
+            raise UploadError(f"pixeldrain upload failed: {e}")
     try:
         data = r.json()
     except Exception:

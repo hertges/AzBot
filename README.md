@@ -380,9 +380,11 @@ Rename the folder with `DATA_DRIVE_FOLDER=…`.
   snapshots your file list, queues the fetch, then polls until the new file
   appears (`UA_POLL_MIN`, default 20 minutes), then posts the link. Needs
   `UA_TOKENS` (upload.am → Account → API); multiple accounts rotate the same
-  way as pixeldrain. Direct links only — the URL must start the download
-  itself, not open a page, so YouTube/Instagram pages still go through
-  yt-dlp to local disk.
+  way as pixeldrain. **URL only** — the URL must start the download itself,
+  not open a page, so YouTube/Instagram pages still go through yt-dlp to
+  local disk. There is no file-upload endpoint at all, so a file that already
+  lives in Telegram cannot be sent there: reply with `/px` (pixeldrain) or
+  `/m` (Drive) for those, and the bot says so instead of a generic hint.
 - `/ualist` — newest files in the upload.am account root, with links.
 - `/directdownload` (also `/gdmlinks`) — connect an Instagram account to this
   chat with a one-time code, then DM Instagram links to the bot's Instagram
