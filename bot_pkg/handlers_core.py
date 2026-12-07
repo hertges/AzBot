@@ -1278,9 +1278,19 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                     uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
                                                 reply_to=file_anchor, task_id=task_id)
                 else:
-                    drive.upload_file_full(zpath, task_id=task_id, rename=rename,
-                                           folder=folder, chat_id=chat_id)
-                throttled_edit(client, chat_id, msg_id, f"✅ Done → {config.DEST_LABEL[dest]}", force=True)
+                    info = drive.upload_file_full(zpath, task_id=task_id, rename=rename,
+                                                  folder=folder, chat_id=chat_id)
+                    if info:   # was the only Drive card with no buttons at all
+                        done_kb = mk_kb(info, [[
+                            InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{info['id']}"),
+                        ], [
+                            InlineKeyboardButton("✏️ Rename", callback_data=f"qren:{info['id']}"),
+                            InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{info['id']}"),
+                        ]])
+                summary = f"✅ Done — <code>{fmtsz(size)}</code> → {config.DEST_LABEL[dest]}"
+                if info and info.get("link"):
+                    summary += f"\n{info['link']}"
+                throttled_edit(client, chat_id, msg_id, summary, markup=done_kb, force=True)
             finally:
                 # zpath lives OUTSIDE task_dir (so zip_dir can't zip itself) —
                 # without this finally, any upload error leaked the archive

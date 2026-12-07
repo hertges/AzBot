@@ -293,11 +293,21 @@ Rename the folder with `DATA_DRIVE_FOLDER=…`.
 - `/drive` — full folder-navigating Drive browser: tap into subfolders,
   breadcrumb + "⬆️ Back", file sizes shown right in the list, "📁 New
   folder", jump-to-any-page pagination (not just forward), and tapping a
-  file gives 🔗 Open / ✏️ Rename / 🗑 Delete. A folder can be deleted too
-  (with confirmation) — except the configured root, which is never
-  offered for deletion. Files sent to Drive via `/m`/`/zm` also get
-  Rename/Delete buttons right on the completion message. `/drivesearch
+  file gives 🔗 Open / ✏️ Rename / 🗑 Delete / 🔒 sharing. A folder can be
+  deleted too (with confirmation) — except the configured root, which is
+  never offered for deletion. Files sent to Drive via `/m`/`/zm` also get
+  Rename/Delete/🔒 buttons right on the completion message. `/drivesearch
   <query>` — search by name across the whole Drive.
+- **🔒 Sharing (public / private)** — every Drive result carries one toggle
+  button: it reads "🔒 Make private" when the file is link-shared (uploads
+  are public by default, so this is the usual case) and "🌐 Make public"
+  when it is not. Same button on the `/drive` file card, which also prints
+  the current state ("🌐 public — anyone with the link" / "🔒 private —
+  link-only"). Making a file private removes every `anyone`/`domain`
+  permission — the link stops working for everyone except you and whoever
+  you shared it with directly. Applies to `/m`, `/zm`, `/gm`, `/um`,
+  `/zipm`, gallery and unzip-mirror results. rclone remotes have no Drive
+  permissions API, so those cards show no toggle.
 - `/cookie` — tap a profile to switch, or the ⚙️ next to it to rename or
   delete that profile. Reply to a Netscape-format `cookies.txt` with
   `/cookie <name>` to add a new one (needed for private Instagram
