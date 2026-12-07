@@ -28,6 +28,7 @@ Errors and what the bot does:
   network, timeout                                 transient → do not rotate, report error
 """
 import os
+import shutil
 import threading
 import time
 from urllib.parse import urlparse
@@ -36,10 +37,10 @@ import requests
 from pyrogram import filters
 from pyrogram.types import Message
 
-from . import config, state, log
+from . import config, state, log, drive
 from .core import app
 from .keyring import Keyring
-from .utils import esc, fmtsz, guarded, safe_edit, throttled_edit
+from .utils import esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit
 
 logger = log.get(__name__)
 
@@ -148,87 +149,74 @@ def _describe(f):
             f.get("download_page_url") or f"https://upload.am/d/{f.get('uuid')}")
 
 
-def _poll(client, chat_id, msg_id, before, name_hint, task_id, tok):
+def _poll(client, chat_id, msg_id, before, name_hint, task_id, tok, bridge=None):
+    """bridge — (drive_file_id, drive_name) when this fetch is running off a
+    temporary Drive copy. Cleaned up on EVERY exit path: deleted when
+    upload.am has the file, made private again when it doesn't, so a failure
+    never leaves a world-readable orphan behind."""
     deadline = time.time() + max(1, int(os.environ.get("UA_POLL_MIN", "20") or 20)) * 60
     last = 0.0
-    while time.time() < deadline:
-        time.sleep(POLL_EVERY)
-        if state.is_cancelled(task_id):
-            return safe_edit(client, chat_id, msg_id, "🛑 Stopped checking.", force=True)
+
+    def _cleanup(done):
+        if not bridge:
+            return ""
+        fid, dname = bridge
+        if done:
+            ok = drive.delete_file(fid) is not False
+            logger.info(f"upload.am bridge: drive copy {fid} removed={ok}")
+            return ("\n🧹 Temporary Drive copy removed."
+                    if ok else
+                    f"\n⚠️ Couldn't delete the Drive copy <code>{esc(dname)}</code> — "
+                    f"it's still in your Drive, private.")
         try:
-            found = _pick_new(before, _root_files(tok))
-        except UaError as e:
-            logger.warning(f"upload.am poll: {e.code} — {e}")
-            if KEYS.classify(e.code) == "dead":
-                KEYS.mark_dead(tok, e.code)
+            drive.make_public_file(fid, public=False)
+            return (f"\n🔒 Drive copy <code>{esc(dname)}</code> kept, but private again.")
+        except Exception as e:
+            logger.warning(f"upload.am bridge: couldn't re-private {fid}: {e}")
+            return (f"\n⚠️ Drive copy <code>{esc(dname)}</code> is STILL PUBLIC — "
+                    f"make it private from <code>/drive</code>.")
+
+    try:
+        while time.time() < deadline:
+            time.sleep(POLL_EVERY)
+            if state.is_cancelled(task_id):
                 return safe_edit(client, chat_id, msg_id,
-                                 f"❌ upload.am rejected the token used for this fetch "
-                                 f"({esc(e.code)}) — the file may still arrive; "
-                                 f"check <code>/ualist</code>.", force=True)
-            continue
-        if found:
-            name, size, link = _describe(found)
-            state.drop_job(task_id)
-            return safe_edit(client, chat_id, msg_id,
-                             f"✅ <b>Fetched by upload.am</b>\n"
-                             f"📄 <code>{esc(name)}</code> — {fmtsz(size)}\n"
-                             f"🔗 {link}", force=True)
-        now = time.time()
-        if now - last > 60:
-            last = now
-            throttled_edit(client, chat_id, msg_id,
-                           f"⏳ upload.am is still fetching <code>{esc(name_hint[:60])}</code>…\n"
-                           f"<i>{int((deadline - now) // 60)} min before I stop checking.</i>")
-    state.drop_job(task_id)
-    safe_edit(client, chat_id, msg_id,
-              f"⌛ Stopped waiting for <code>{esc(name_hint[:60])}</code>.\n"
-              "The fetch may still finish — check <code>/ualist</code> in a few minutes, "
-              "or the failure email if it died.", force=True)
+                                 "🛑 Stopped checking." + _cleanup(False), force=True)
+            try:
+                found = _pick_new(before, _root_files(tok))
+            except UaError as e:
+                logger.warning(f"upload.am poll: {e.code} — {e}")
+                if KEYS.classify(e.code) == "dead":
+                    KEYS.mark_dead(tok, e.code)
+                    return safe_edit(client, chat_id, msg_id,
+                                     f"❌ upload.am rejected the token used for this fetch "
+                                     f"({esc(e.code)}) — the file may still arrive; "
+                                     f"check <code>/ualist</code>." + _cleanup(False), force=True)
+                continue
+            if found:
+                name, size, link = _describe(found)
+                state.drop_job(task_id)
+                return safe_edit(client, chat_id, msg_id,
+                                 f"✅ <b>Fetched by upload.am</b>\n"
+                                 f"📄 <code>{esc(name)}</code> — {fmtsz(size)}\n"
+                                 f"🔗 {link}" + _cleanup(True), force=True)
+            now = time.time()
+            if now - last > 60:
+                last = now
+                throttled_edit(client, chat_id, msg_id,
+                               f"⏳ upload.am is still fetching <code>{esc(name_hint[:60])}</code>…\n"
+                               f"<i>{int((deadline - now) // 60)} min before I stop checking.</i>")
+        state.drop_job(task_id)
+        safe_edit(client, chat_id, msg_id,
+                  f"⌛ Stopped waiting for <code>{esc(name_hint[:60])}</code>.\n"
+                  "The fetch may still finish — check <code>/ualist</code> in a few minutes, "
+                  "or the failure email if it died." + _cleanup(False), force=True)
+    finally:
+        state.drop_job(task_id)
 
 
-def _auth(_, __, m: Message):
-    return bool(m.from_user) and state.is_authorized(m.from_user.id)
-
-
-Authorized = filters.create(_auth)
-
-
-@app.on_message(filters.command("ua") & Authorized)
-@guarded
-def cmd_ua(client, message):
-    if not KEYS.configured():
-        return message.reply_text(
-            "⚠️ No upload.am token configured. Get one at upload.am → Account → API, "
-            "then add <code>UA_TOKENS=ua_live_…</code> to .env "
-            "(comma-separated for several accounts).")
-
-    parts = message.text.split(maxsplit=1)
-    url = parts[1].strip() if len(parts) > 1 else ""
-    reply = message.reply_to_message
-    if not url and reply:
-        # upload.am only ever FETCHES a URL — there is no file-upload endpoint
-        # (POST /api/v1/remote-upload is the only ingest path), so a file that
-        # lives inside Telegram cannot be sent there at all. Say that instead
-        # of the generic "direct links only" line, which reads as a bug.
-        if reply.media or reply.document:
-            return message.reply_text(
-                "🚫 upload.am can only <b>fetch a URL</b> — it has no way to "
-                "receive a file that lives inside Telegram, so replying to a "
-                "video/file can't work.\n\n"
-                "<b>For a file you can't link to:</b>\n"
-                "• <code>/px</code> — reply to it and get a pixeldrain link\n"
-                "• <code>/m</code> — reply to it and send it to Drive\n"
-                "• <code>/l</code> — reply to it and get it back in chat")
-        found = config.URL_RE.search(reply.text or reply.caption or "")
-        url = found.group(0).rstrip(").,]>\"'") if found else ""
-    if not url.startswith(("http://", "https://")):
-        return message.reply_text(
-            "🔗 <code>/ua &lt;direct file URL&gt;</code> — upload.am fetches the URL "
-            "into your account, so nothing is downloaded to this server.\n"
-            "The URL must start the download itself, not open a web page.")
-
-    name_hint = os.path.basename(urlparse(url).path) or url
-    status = message.reply_text(f"📤 Asking upload.am to fetch <code>{esc(name_hint[:60])}</code>…")
+def _start_fetch(client, message, url, name_hint, status, bridge=None):
+    """Snapshot the accounts, queue the fetch, hand off to the poller."""
     try:
         # Snapshot EVERY account before queuing: rotation may land on any of them,
         # and a snapshot taken afterwards would already contain the new file.
@@ -252,16 +240,121 @@ def cmd_ua(client, message):
             "all_tokens_exhausted": "every upload.am account is full or rejected the file",
             "network": f"couldn't reach upload.am ({e})",
         }.get(e.code, str(e))
+        if bridge:
+            try:
+                drive.delete_file(bridge[0])
+                hint += "\n🧹 Temporary Drive copy deleted."
+            except Exception as ex:
+                logger.warning(f"upload.am bridge: cleanup failed for {bridge[0]}: {ex}")
+                hint += f"\n⚠️ The Drive copy <code>{esc(bridge[1])}</code> is still PUBLIC — remove it from /drive."
         return safe_edit(client, message.chat.id, status.id, f"❌ {esc(hint)}")
 
     task_id = f"ua{status.id}"
     state.register_job(task_id, message.chat.id, status.id, "uploadam", None)
     safe_edit(client, message.chat.id, status.id,
               f"📥 upload.am is fetching <code>{esc(name_hint[:60])}</code>…\n"
-              "<i>No local disk used. I'll post the link when it lands.</i>")
+              "<i>No local disk used. I'll post the link when it lands.</i>"
+              + ("\n<i>A temporary public Drive copy is being used for the fetch.</i>"
+                 if bridge else ""))
     threading.Thread(target=_poll,
-                     args=(client, message.chat.id, status.id, before, name_hint, task_id, tok),
+                     args=(client, message.chat.id, status.id, before, name_hint,
+                           task_id, tok, bridge),
                      daemon=True, name="ua-poll").start()
+
+
+def _bridge_via_drive(client, message, reply):
+    """upload.am fetches URLs only, so a file that lives in Telegram needs one.
+    Drive supplies it: upload privately → publish the direct-download URL →
+    queue the fetch → delete the copy when upload.am has it (or make it private
+    again if the fetch never lands). The copy is public for the fetch only."""
+    if not drive.get_service():
+        return message.reply_text(
+            "🚫 upload.am can only fetch a URL, and Drive isn't configured, so "
+            "there's no way to give it this file.\n\n"
+            "Set up Drive (<code>/drivelogin</code>), or use <code>/px</code> "
+            "for a pixeldrain link instead.")
+
+    task_id = new_task_id()
+    work = os.path.join(config.DOWNLOAD_DIR, task_id)
+    os.makedirs(work, exist_ok=True)
+    status = message.reply_text("⬇️ Fetching the file from Telegram…")
+    try:
+        path = client.download_media(reply, file_name=os.path.join(work, ""))
+        if not path:
+            return safe_edit(client, message.chat.id, status.id, "❌ Couldn't download that file.")
+        name = os.path.basename(path)
+        size = os.path.getsize(path)
+
+        safe_edit(client, message.chat.id, status.id,
+                  f"⬆️ Uploading <code>{esc(name)}</code> ({fmtsz(size)}) to Drive "
+                  f"as a temporary copy…")
+        info = drive.upload_file_full(path, task_id=task_id, chat_id=message.chat.id,
+                                      make_public=False)
+        if not info:
+            return safe_edit(client, message.chat.id, status.id,
+                             "❌ Drive upload failed — nothing was sent to upload.am.")
+        if info.get("api") == "rclone":
+            return safe_edit(client, message.chat.id, status.id,
+                             "❌ This chat's cloud target is an rclone remote, which can't "
+                             "issue a public link. Switch to Drive in /settings.")
+        fid = info["id"]
+
+        if drive.make_public_file(fid, public=True) is not True:
+            drive.delete_file(fid)
+            return safe_edit(client, message.chat.id, status.id,
+                             "❌ Couldn't make the Drive copy public, so upload.am can't "
+                             "reach it. Copy deleted.")
+
+        # Direct-download URL, not the /view page: upload.am must receive the
+        # bytes, and the view page is HTML.
+        url = f"https://drive.google.com/uc?export=download&id={fid}"
+        safe_edit(client, message.chat.id, status.id,
+                  f"📤 Asking upload.am to fetch <code>{esc(name[:60])}</code> from the "
+                  f"temporary Drive copy…")
+        return _start_fetch(client, message, url, name, status, bridge=(fid, name))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _auth(_, __, m: Message):
+    return bool(m.from_user) and state.is_authorized(m.from_user.id)
+
+
+Authorized = filters.create(_auth)
+
+
+@app.on_message(filters.command("ua") & Authorized)
+@guarded
+def cmd_ua(client, message):
+    if not KEYS.configured():
+        return message.reply_text(
+            "⚠️ No upload.am token configured. Get one at upload.am → Account → API, "
+            "then add <code>UA_TOKENS=ua_live_…</code> to .env "
+            "(comma-separated for several accounts).")
+
+    parts = message.text.split(maxsplit=1)
+    url = parts[1].strip() if len(parts) > 1 else ""
+    reply = message.reply_to_message
+    if not url and reply:
+        if reply.media or reply.document:
+            # upload.am only fetches URLs, so a Telegram file has to be given a
+            # URL first. Drive is the bridge: upload privately, publish for the
+            # fetch, then delete the copy once upload.am has it (or re-private
+            # it on failure). Without this the file could never get there.
+            return _bridge_via_drive(client, message, reply)
+        found = config.URL_RE.search(reply.text or reply.caption or "")
+        url = found.group(0).rstrip(").,]>\"'") if found else ""
+    if not url.startswith(("http://", "https://")):
+        return message.reply_text(
+            "🔗 <code>/ua &lt;direct file URL&gt;</code> — upload.am fetches the URL "
+            "into your account, so nothing is downloaded to this server.\n"
+            "The URL must start the download itself, not open a web page.\n\n"
+            "Replying to a video or file also works: I'll stage it through Drive "
+            "for upload.am and clean up afterwards.")
+
+    name_hint = os.path.basename(urlparse(url).path) or url
+    status = message.reply_text(f"📤 Asking upload.am to fetch <code>{esc(name_hint[:60])}</code>…")
+    return _start_fetch(client, message, url, name_hint, status)
 
 
 @app.on_message(filters.command("ualist") & Authorized)

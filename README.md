@@ -382,9 +382,17 @@ Rename the folder with `DATA_DRIVE_FOLDER=…`.
   `UA_TOKENS` (upload.am → Account → API); multiple accounts rotate the same
   way as pixeldrain. **URL only** — the URL must start the download itself,
   not open a page, so YouTube/Instagram pages still go through yt-dlp to
-  local disk. There is no file-upload endpoint at all, so a file that already
-  lives in Telegram cannot be sent there: reply with `/px` (pixeldrain) or
-  `/m` (Drive) for those, and the bot says so instead of a generic hint.
+  local disk.
+- `/ua` **as a reply to a video/file** — upload.am has no file-upload
+  endpoint (only `POST /api/v1/remote-upload`, which fetches a URL), so the
+  bot bridges through Drive for you: the file is downloaded, uploaded to
+  Drive **privately**, published just long enough for upload.am to fetch the
+  direct-download URL, then the Drive copy is **deleted** once upload.am has
+  it. If the fetch fails or is refused, the copy is deleted or made private
+  again — a failure never leaves a world-readable file behind. The copy is
+  public for a few minutes at most, so don't use this path for anything you
+  wouldn't briefly share. Needs Drive configured (an rclone remote can't
+  issue public links, so it's refused).
 - `/ualist` — newest files in the upload.am account root, with links.
 - `/directdownload` (also `/gdmlinks`) — connect an Instagram account to this
   chat with a one-time code, then DM Instagram links to the bot's Instagram
