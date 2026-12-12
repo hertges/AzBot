@@ -70,9 +70,8 @@ def upload_file_full(fpath, remote, progress_cb=None, task_id=None, rename=None,
             rename += ext
         name = rename
     else:
-        name = re.sub(r"\s*\[[0-9A-Za-z_-]{16,64}\]$", "", os.path.splitext(base)[0]).strip() or base
-        if not name.endswith(ext):
-            name += ext
+        # Exact source filename — no stripping/mangling.
+        name = base
 
     rel_folder = (folder or "").strip().strip("/")
     remote_path = f"{rel_folder}/{name}" if rel_folder else name

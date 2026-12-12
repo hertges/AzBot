@@ -14,7 +14,7 @@ KNOWN_COMMANDS = [
     "zipl", "zipm", "unzip", "unzipl", "unzipm", "unzipmulti",
     "gallery", "g", "galleryl", "gm", "gallerym", "galleryz", "galleryzm",
     "clone", "clonem",
-    "px", "ua", "ualist",
+    "px", "pxlist", "ua", "ualist",
     "cookie", "settings", "setname", "drive", "drivesearch", "drivelist",
     "driveaccounts", "drivelogin", "addaccount",
     "stats", "clean", "cancel", "cancelall", "ca", "sh", "shell", "shc", "shexit", "shq",

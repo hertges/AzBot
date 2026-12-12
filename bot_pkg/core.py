@@ -251,6 +251,7 @@ def start():
                 BotCommand("drive", "Browse & manage Google Drive"),
                 BotCommand("drivesearch", "Search files in Google Drive"),
                 BotCommand("px", "Reply to a file → pixeldrain public link"),
+                BotCommand("pxlist", "List & manage pixeldrain files"),
                 BotCommand("ua", "upload.am: fetch a link into your cloud"),
                 BotCommand("ualist", "Newest upload.am files"),
                 BotCommand("cookie", "Cookies.txt profiles (IG/age-gated)"),

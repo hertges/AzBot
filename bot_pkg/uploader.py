@@ -56,18 +56,11 @@ def _progress_cb(client, chat_id, msg_id, label, task_id=None):
     return cb
 
 def _clean_caption(fpath):
-    """File names (especially from generic-extractor/gallery-dl output)
-    can contain brackets, asterisks, underscores etc. that Telegram's
-    default markdown parser misreads as formatting — that's what produced
-    the garbled reply + phantom link-preview bubble. Captions are sent
-    with parse_mode disabled below, but keep this human-readable too.
-    Also strips yt-dlp's trailing ' [id]' suffix — generic-extractor ids
-    are 32-char URL hashes, not human content ("IPZZ-541 FHD CH.mp4
-    [1ariUO9…ld]" reads terribly as a caption)."""
-    name = os.path.splitext(os.path.basename(fpath))[0]
-    name = re.sub(r"\s*\[[0-9A-Za-z_-]{16,64}\]$", "", name)   # yt-dlp [id]
-    name = name.replace("_", " ").strip()
-    return name[:1020] or "file"
+    """Exact source filename (no extension) as the caption — what the
+    file is actually called, underscores and brackets included. Captions
+    are sent with parse_mode disabled at the send sites below, so the
+    filename can't be misread as formatting."""
+    return os.path.splitext(os.path.basename(fpath))[0][:1020] or "file"
 
 
 def _quality_line(video_meta):

@@ -300,14 +300,8 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
             rename = rename + ext
         name = rename
     else:
-        # strip yt-dlp's trailing " [id]" suffix from the DISPLAY name —
-        # generic-extractor ids are 32-char hash strings, ugly in Drive
-        # listings. The file on disk keeps its name (collision safety);
-        # only the Drive copy gets the clean one.
-        import re as _re
-        name = _re.sub(r"\s*\[[0-9A-Za-z_-]{16,64}\]$",
-                       "", os.path.splitext(base)[0]).strip() or base
-        name += ext
+        # Exact source filename — no stripping/mangling.
+        name = base
 
     meta = {"name": name}
     if folder:

@@ -140,7 +140,8 @@ HELP = {
            "<code>/drive</code> — browse Drive: get links, send files here, rename/delete, "
            "make public 🔓 / private 🔒, new folders • <code>/drivesearch &lt;q&gt;</code>\n\n"
            "<code>/px</code> — reply to a file: upload it to pixeldrain and get a public "
-           "download link back (tries every <code>PIXELDRAIN_API_KEYS</code> account)\n"
+           "download link back (tries every <code>PIXELDRAIN_API_KEYS</code> account) • "
+           "<code>/pxlist</code> — files across all accounts\n"
            "<code>/ua &lt;url&gt;</code> — upload.am fetches the URL into your cloud, "
            "no local disk used. Replying to a video/file also works (staged through "
            "a temporary Drive copy, deleted afterwards) • <code>/ualist</code> — "
@@ -195,6 +196,8 @@ HELP = {
               "<code>/px</code> — reply to a file: upload it to pixeldrain and get a "
               "public download link back (rotates through every "
               "<code>PIXELDRAIN_API_KEYS</code> account)\n"
+              "• <code>/pxlist</code> — newest pixeldrain files across all accounts "
+              "(<code>/px del &lt;id&gt;</code> deletes one)\n"
               "<code>/ua &lt;url&gt;</code> — upload.am fetches the URL into your cloud, "
               "no local disk used. Replying to a video/file works too: it's staged "
               "through a temporary Drive copy that's deleted afterwards. "
@@ -939,7 +942,11 @@ def show_quality_picker(client, message, url, dest, zip_output, rename=None, fol
     # ALWAYS show the menu (even BEST-only): silently downloading an
     # entire playlist without asking was the complaint.
     video_opts = [o for o in options[1:] if "🎵" not in o["label"]]
-    if not is_playlist and len(video_opts) <= 1:
+    # ==1, not <=1: ZERO video formats (restricted cookie/SABR table) must
+    # not be mislabelled "one quality available" and auto-grabbed — that
+    # just dies inside yt-dlp with "format is not available". With 0 the
+    # picker (BEST button) is shown instead so the user can still proceed.
+    if not is_playlist and len(video_opts) == 1:
         throttled_edit(client, message.chat.id, status.id,
                         f"🎬 <b>{esc(title[:70])}</b>\nOne quality available — grabbing it…",
                         force=True)
@@ -1121,7 +1128,7 @@ def cb_quality_retry(client, cq):
     try:
         title, options, is_pl = engine.probe_qualities(t["url"], cq.message.chat.id)
         video_opts = [o for o in options[1:] if "🎵" not in o["label"]]
-        if not is_pl and len(video_opts) <= 1:
+        if not is_pl and len(video_opts) == 1:
             return queue_leech_job(client, cq.message, t["url"], t["dest"],
                                    t["zip_output"], rename=t["rename"], folder=t["folder"])
         _do_picker(client, cq.message, cq.message.id, t["url"], t["dest"],

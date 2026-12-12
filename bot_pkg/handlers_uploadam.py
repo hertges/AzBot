@@ -35,7 +35,7 @@ from urllib.parse import urlparse
 
 import requests
 from pyrogram import filters
-from pyrogram.types import Message
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, state, log, drive
 from .core import app
@@ -130,6 +130,38 @@ def _root_files(tok=None):
     return list(body.get("data") or [])
 
 
+def _all_root_files():
+    """Root files from EVERY configured token, tagged with account index
+    (1-based, env order) and key fingerprint for targeted deletes."""
+    out = []
+    for idx, tok in enumerate(KEYS.keys(), 1):
+        try:
+            files = _root_files(tok)
+        except UaError as e:
+            logger.warning(f"upload.am list skipped key #{idx}: {e.code}")
+            continue
+        for f in files:
+            f["_acct"] = idx
+            f["_fp"] = KEYS.fp(tok)
+            out.append(f)
+    out.sort(key=lambda f: f.get("created_at") or "", reverse=True)
+    return out
+
+
+def _delete_ua_file(uuid, fp=None):
+    """Delete one upload.am file. With fp, only that account is tried
+    (uuids are per-account); without, every token gets a chance."""
+    for tok in KEYS.keys():
+        if fp and KEYS.fp(tok) != fp:
+            continue
+        try:
+            _call("DELETE", f"/files/{uuid}", tok)
+            return True
+        except UaError:
+            continue
+    return False
+
+
 def _pick_new(before, files):
     """Newest file that was not in the snapshot, or None.
 
@@ -201,6 +233,15 @@ def _poll(client, chat_id, msg_id, before, name_hint, task_id, tok, bridge=None)
                                           f"check <code>/ualist</code>." + _cleanup(False), force=True)
                 continue
             if found:
+                # A bridged Drive fetch lands as "download"/"uc" — upload.am
+                # names remote files from the URL path and ignores Drive's
+                # filename. Restore the source name on upload.am itself.
+                if bridge and found.get("uuid") and (found.get("name") in ("download", "uc", "", None)):
+                    try:
+                        _call("PATCH", f"/files/{found['uuid']}", tok, json={"name": bridge[1]})
+                        found["name"] = bridge[1]
+                    except Exception as e:
+                        logger.warning(f"upload.am rename skipped: {e}")
                 name, size, link = _describe(found)
                 state.drop_job(task_id)
                 return throttled_edit(client, chat_id, msg_id,
@@ -356,6 +397,10 @@ def cmd_ua(client, message):
 
     parts = message.text.split(maxsplit=1)
     url = parts[1].strip() if len(parts) > 1 else ""
+    if url.lower().startswith(("del ", "rm ", "delete ")):
+        uid = url.split(maxsplit=1)[1].strip()
+        ok = _delete_ua_file(uid)
+        return message.reply_text(f"🗑 Deleted <code>{esc(uid)}</code>." if ok else f"❌ Couldn't delete <code>{esc(uid)}</code>.")
     reply = message.reply_to_message
     if not url and reply:
         if reply.media or reply.document:
@@ -372,11 +417,31 @@ def cmd_ua(client, message):
             "into your account, so nothing is downloaded to this server.\n"
             "The URL must start the download itself, not open a web page.\n\n"
             "Replying to a video or file also works: I'll stage it through Drive "
-            "for upload.am and clean up afterwards.")
+            "for upload.am and clean up afterwards.\n"
+            "<code>/ua del &lt;id&gt;</code> deletes a file (see <code>/ualist</code>).")
 
     name_hint = os.path.basename(urlparse(url).path) or url
     status = message.reply_text(f"📤 Asking upload.am to fetch <code>{esc(name_hint[:60])}</code>…")
     return _start_fetch(client, message, url, name_hint, status)
+
+
+def _ualist_render():
+    """(text, markup-or-None) for /ualist and its refresh after a delete:
+    newest files across ALL tokens, one 🗑 button per file."""
+    files = _all_root_files()[:10]
+    if not files:
+        return "📂 Nothing in any upload.am account root yet.", None
+    lines = ["📂 <b>upload.am — newest in root (all accounts)</b>"]
+    rows = []
+    for f in files:
+        name, size, link = _describe(f)
+        lines.append(f"• [#{f.get('_acct', '?')}] <a href=\"{link}\">{esc(name)}</a> — {fmtsz(size)}")
+        if f.get("uuid"):
+            rows.append([InlineKeyboardButton(
+                f"🗑 #{f.get('_acct', '?')} {name[:28]}",
+                callback_data=f"uadel:{f.get('_fp', '')}:{f['uuid']}")])
+    lines.append("\n<i>Free plan: files are deleted 30 days after the last download.</i>")
+    return "\n".join(lines), (InlineKeyboardMarkup(rows) if rows else None)
 
 
 @app.on_message(filters.command("ualist") & Authorized)
@@ -384,16 +449,19 @@ def cmd_ua(client, message):
 def cmd_ualist(client, message):
     if not KEYS.configured():
         return message.reply_text("⚠️ No upload.am token configured (<code>UA_TOKENS</code>).")
-    try:
-        files = _root_files()
-    except UaError as e:
-        return message.reply_text(f"❌ upload.am: {esc(str(e))}")
-    if not files:
-        return message.reply_text("📂 Nothing in the upload.am root yet.")
-    files.sort(key=lambda f: f.get("created_at") or "", reverse=True)
-    lines = ["📂 <b>upload.am — newest in root</b>"]
-    for f in files[:10]:
-        name, size, link = _describe(f)
-        lines.append(f"• <a href=\"{link}\">{esc(name)}</a> — {fmtsz(size)}")
-    lines.append("\n<i>Free plan: files are deleted 30 days after the last download.</i>")
-    message.reply_text("\n".join(lines))
+    text, kb = _ualist_render()
+    message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@app.on_callback_query(filters.regex(r"^uadel:"))
+@guarded
+def cb_ua_delete(client, cq):
+    parts = cq.data.split(":", 2)
+    if len(parts) < 3:
+        return cq.answer("Bad button.", show_alert=True)
+    _, fp, uid = parts
+    ok = _delete_ua_file(uid, fp or None)
+    cq.answer("🗑 Deleted." if ok else "❌ Couldn't delete that file.", show_alert=not ok)
+    if ok:
+        text, kb = _ualist_render()
+        safe_edit(client, cq.message.chat.id, cq.message.id, text, reply_markup=kb)

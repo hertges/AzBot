@@ -3,6 +3,7 @@
 `/px` as a reply to a file → uploads it and returns a shareable pixeldrain link
 plus a direct download URL. AzBot's own destinations are Telegram and Drive;
 neither can hand an outside script a fetchable URL, which is the point here.
+`/pxlist` lists files across every key (🗑 buttons); `/px del <id>` deletes one.
 
 Env:
   PIXELDRAIN_API_KEYS=key1,key2,key3   # comma/newline separated, tried in order
@@ -32,7 +33,7 @@ from urllib.parse import quote
 
 import requests
 from pyrogram import filters
-from pyrogram.types import Message
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, state, log
 from .core import app
@@ -176,6 +177,41 @@ def upload(path, progress=None):
     raise UploadError(f"every pixeldrain key is unusable{why}")
 
 
+def _list_all_px_files():
+    """Files from EVERY configured key, tagged with account index
+    (1-based, env order) and key fingerprint for targeted deletes."""
+    out = []
+    for idx, key in enumerate(KEYS.keys(), 1):
+        try:
+            r = requests.get(f"{BASE}/user/files", auth=("", key), timeout=(15, 30))
+            if r.status_code != 200:
+                logger.warning(f"pixeldrain list key #{idx} failed: HTTP {r.status_code}")
+                continue
+            for f in (r.json().get("files") or []):
+                f["_acct"] = idx
+                f["_fp"] = KEYS.fp(key)
+                out.append(f)
+        except Exception as e:
+            logger.warning(f"pixeldrain list skipped key #{idx}: {e}")
+    out.sort(key=lambda f: f.get("date_upload") or "", reverse=True)
+    return out
+
+
+def _delete_px_file(fid, fp=None):
+    """Delete one pixeldrain file. With fp, only that account is tried
+    (file ids are per-account); without, every key gets a chance."""
+    for key in KEYS.keys():
+        if fp and KEYS.fp(key) != fp:
+            continue
+        try:
+            r = requests.delete(f"{BASE}/file/{fid}", auth=("", key), timeout=(15, 30))
+            if r.status_code in (200, 204):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 # ── /px handler ────────────────────────────────────────────────────────────
 # Runs in the handler thread pool (utils.guarded), so a long upload can't
 # freeze the network loop. No queue job, no cancel button: one file, one reply.
@@ -190,11 +226,20 @@ Authorized = filters.create(_auth)
 @app.on_message(filters.command("px") & Authorized)
 @guarded
 def cmd_px(client, message):
+    parts = (message.text or "").split()
+    if len(parts) >= 3 and parts[1].lower() in ("del", "rm", "delete"):
+        fid = parts[2].strip().rstrip("/")
+        if "/" in fid:  # a pasted pixeldrain URL works too
+            fid = fid.rsplit("/", 1)[-1]
+        ok = _delete_px_file(fid)
+        return message.reply_text(f"🗑 Deleted <code>{esc(fid)}</code>." if ok else f"❌ Couldn't delete <code>{esc(fid)}</code>.")
     reply = message.reply_to_message
     if not reply or not (reply.media or reply.document):
         return message.reply_text(
             "🔗 Reply to a file with <code>/px</code> and I'll upload it to "
-            "pixeldrain and return a public link.")
+            "pixeldrain and return a public link.\n"
+            "<code>/pxlist</code> — files across all accounts • "
+            "<code>/px del &lt;id&gt;</code> deletes one.")
     if not KEYS.configured() and not _fallback_on():
         return message.reply_text(
             "⚠️ Nothing configured: set <code>PIXELDRAIN_API_KEYS</code> in .env "
@@ -226,8 +271,56 @@ def cmd_px(client, message):
             lines.append(f"⬇️ Direct: {res['direct']}")
         if res.get("note"):
             lines.append(f"ℹ️ {esc(res['note'])}")
-        safe_edit(client, message.chat.id, status.id, "\n".join(lines))
+        # throttled_edit (not safe_edit): it cancels any pending progress
+        # timer for this message first — with safe_edit the delayed 100%
+        # bar timer fired 1-3s later and overwrote this link.
+        throttled_edit(client, message.chat.id, status.id, "\n".join(lines), force=True)
     except UploadError as e:
-        safe_edit(client, message.chat.id, status.id, f"❌ {esc(e)}")
+        throttled_edit(client, message.chat.id, status.id, f"❌ {esc(e)}", force=True)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _pxlist_render():
+    """(text, markup-or-None) for /pxlist and its refresh after a delete:
+    newest files across ALL keys, one 🗑 button per file."""
+    files = _list_all_px_files()[:10]
+    if not files:
+        return "📂 Nothing on any pixeldrain account yet.", None
+    lines = ["📂 <b>pixeldrain — newest files (all accounts)</b>"]
+    rows = []
+    for f in files:
+        fid = str(f.get("id") or "")
+        name = f.get("name") or "file"
+        size = f.get("size") or 0
+        if fid:
+            lines.append(f"• [#{f.get('_acct', '?')}] <a href=\"https://pixeldrain.com/u/{fid}\">{esc(name)}</a> — {fmtsz(size)}")
+            rows.append([InlineKeyboardButton(
+                f"🗑 #{f.get('_acct', '?')} {name[:28]}",
+                callback_data=f"pxdel:{f.get('_fp', '')}:{fid}")])
+        else:
+            lines.append(f"• [#{f.get('_acct', '?')}] {esc(name)} — {fmtsz(size)}")
+    return "\n".join(lines), (InlineKeyboardMarkup(rows) if rows else None)
+
+
+@app.on_message(filters.command("pxlist") & Authorized)
+@guarded
+def cmd_pxlist(client, message):
+    if not KEYS.configured():
+        return message.reply_text("⚠️ No pixeldrain key configured (<code>PIXELDRAIN_API_KEYS</code>).")
+    text, kb = _pxlist_render()
+    message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
+
+
+@app.on_callback_query(filters.regex(r"^pxdel:"))
+@guarded
+def cb_px_delete(client, cq):
+    parts = cq.data.split(":", 2)
+    if len(parts) < 3:
+        return cq.answer("Bad button.", show_alert=True)
+    _, fp, fid = parts
+    ok = _delete_px_file(fid, fp or None)
+    cq.answer("🗑 Deleted." if ok else "❌ Couldn't delete that file.", show_alert=not ok)
+    if ok:
+        text, kb = _pxlist_render()
+        safe_edit(client, cq.message.chat.id, cq.message.id, text, reply_markup=kb)

@@ -309,12 +309,13 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
     about extensions post-merge)."""
     os.makedirs(dest_dir, exist_ok=True)
     # ONE template handles both cases: %(playlist_index|)s is empty for
-    # single videos (bare "Title [id].ext") and "NN - " for playlist
+    # single videos (bare "Title.ext" — the clean source name, no
+    # " [id]" suffix to strip downstream) and "NN - " for playlist
     # entries — so a playlist never collides names and never produces the
     # ".NA" placeholder prepare_filename used to return.
     outtmpl = os.path.join(
         dest_dir,
-        "%(playlist_index|)s%(playlist_index& - |)s%(title).150B [%(id)s].%(ext)s")
+        "%(playlist_index|)s%(playlist_index& - |)s%(title).150B.%(ext)s")
     opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate)
 
     if format_selector == "audio":
@@ -429,8 +430,26 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
                 opts["postprocessor_hooks"] = [_on_pp]
                 logger.info(f"[{task_id}] playlist detected — streaming entries as they finish")
         opts["progress_hooks"] = [hook]
-        with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        try:
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except CancelledError:
+            raise
+        except Exception as e:
+            # A cookie profile can pin yt-dlp to a client whose format
+            # table lacks the requested selector ("Requested format is
+            # not available") — the same wall probe_qualities retries
+            # around. One cookie-less retry; a user-picked selector is
+            # kept, the default widens to bv*+ba/best.
+            if not (opts.get("cookiefile")
+                    and "format is not available" in str(e).lower()):
+                raise
+            logger.warning(f"[{task_id}] format unavailable with cookie — retrying without cookies")
+            opts.pop("cookiefile", None)
+            if not format_selector:
+                opts["format"] = "bv*+ba/best"
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
     except CancelledError:
         logger.info(f"[{task_id}] yt-dlp download cancelled")
         raise
