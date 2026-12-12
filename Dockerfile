@@ -17,7 +17,7 @@ COPY requirements.txt .
 # No `|| echo` swallowing: if a dependency fails to install, the BUILD fails
 # loudly instead of crashing at runtime with ModuleNotFoundError.
 RUN pip install --no-cache-dir -r requirements.txt \
-    && python -c "import pyrogram, tgcrypto, yt_dlp, gallery_dl; print('deps OK')"
+    && python -c "import pyrogram, tgcrypto, yt_dlp, gallery_dl, curl_cffi; print('deps OK')"
 
 COPY . .
 

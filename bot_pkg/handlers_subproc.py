@@ -40,11 +40,23 @@ def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
 
 
 def _parse_aria2_error(lines):
+    """First meaningful error line from aria2/gallery-dl/wget output.
+    Cloudflare/challenge markers win over everything (they explain the
+    failure; a bare HTTP code doesn't), then gallery-dl's HttpError /
+    ChallengeError lines, then aria2 status=NNN, then generic errors."""
+    joined = "\n".join(lines).lower()
+    if "cloudflare" in joined or "challenge" in joined:
+        for line in lines:
+            low = line.lower()
+            if "cloudflare" in low or "challenge" in low:
+                return line.strip()[:180]
     for line in lines:
+        if "HttpError" in line or "ChallengeError" in line:
+            return line.strip()[:180]
         m = re.search(r"status=(\d{3})", line)
         if m:
             return f"HTTP {m.group(1)}"
-        if "[ERROR]" in line or "Exception:" in line:
+        if "[ERROR]" in line or "[error]" in line or "Exception:" in line:
             return line.strip()[:180]
     return None
 
@@ -265,6 +277,40 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             if disp:
                 disp.stop()
             return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+
+        # ── Single IG post/reel fallback: gallery-dl → yt-dlp ─────────────
+        # gallery-dl rides Python's TLS stack; when Cloudflare/IG 403s it
+        # (fingerprint/IP reputation) a single post/reel often still comes
+        # through yt-dlp (+curl-cffi impersonation) via its IG extractor.
+        # Runs BEFORE finalize/the zip branch: `disp` (watcher) is still
+        # live for the non-zip path and picks the new file up, and the zip
+        # path just sees files on disk. Photo-only posts will fail here
+        # (yt-dlp has no video formats) — logged and falls through to the
+        # original gallery-dl error below.
+        if cmd == "gallery" and not state.is_cancelled(task_id):
+            try:
+                from .handlers_instagram import POST_RE as _POST_RE
+                _tail = "\n".join(full_log[-15:]).lower()
+                _has_real = any(
+                    os.path.getsize(os.path.join(r, f)) > 0
+                    and not f.endswith((".part", ".aria2"))
+                    for r, _, fs in os.walk(task_dir) for f in fs)
+                if (not _has_real and _POST_RE.search(url)
+                        and ("cloudflare" in _tail or "challenge" in _tail or "403" in _tail)):
+                    logger.warning(f"[{task_id}] gallery-dl blocked (403/Cloudflare) on single IG post — trying yt-dlp fallback")
+                    throttled_edit(client, chat_id, msg_id,
+                                   "🛡️ gallery-dl was blocked (403/Cloudflare) — retrying via yt-dlp…",
+                                   markup=cancel_kb(task_id), force=True)
+                    try:
+                        from . import engine as _engine
+                        _engine.download(url, chat_id, msg_id, task_id, client, task_dir,
+                                         impersonate="chrome")
+                        full_log.append("[fallback] yt-dlp download attempted after gallery-dl 403/Cloudflare block")
+                    except Exception as _fe:
+                        logger.warning(f"[{task_id}] yt-dlp IG fallback failed: {_fe}")
+                        full_log.append(f"[fallback] yt-dlp also failed: {_fe}")
+            except Exception as _e:
+                logger.warning(f"[{task_id}] IG fallback check failed: {_e}")
 
         if zip_output:
             has_files = any(os.path.getsize(os.path.join(r, f)) > 0

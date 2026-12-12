@@ -13,8 +13,13 @@ tgcrypto>=1.2.5,<2
 # ── Downloaders (deliberately UNPINNED — near-daily fixes upstream) ──────
 # NOT auto-updated at runtime (removed): `pip install -U yt-dlp` in the
 # image / a bot restart is the update path.
-yt-dlp
+# [curl-cffi] extra: browser TLS/HTTP2 impersonation (JA3/JA4) for yt-dlp —
+# Cloudflare-fronted sites (incl. Instagram) fingerprint Python's default
+# TLS stack and 403 it even with valid cookies. gallery-dl has NO curl-cffi
+# support upstream (checked 1.32.x) — it gets -o extractor.*.browser instead.
+yt-dlp[default,curl-cffi]
 gallery-dl
+curl-cffi
 
 # ── Support libs (stable public APIs; always current via pip) ────────────
 requests

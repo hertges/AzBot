@@ -35,7 +35,21 @@ class DownloadError(Exception):
 # spike) and could os.execv-restart the process mid-idle, which looked
 # exactly like the random restarts we've been hunting.
 
-def _ydl_base_opts(chat_id, outtmpl):
+def _curl_cffi_available():
+    """True when curl-cffi (browser TLS impersonation) is importable.
+    Cached — probed once per process, not per download."""
+    try:
+        return _curl_cffi_available._ok
+    except AttributeError:
+        try:
+            import curl_cffi  # noqa: F401
+            _curl_cffi_available._ok = True
+        except Exception:
+            _curl_cffi_available._ok = False
+        return _curl_cffi_available._ok
+
+
+def _ydl_base_opts(chat_id, outtmpl, impersonate=None):
     opts = {
         "quiet": True, "no_warnings": True, "noprogress": True,
         "nocheckcertificate": True, "geo_bypass": True,
@@ -48,10 +62,11 @@ def _ydl_base_opts(chat_id, outtmpl):
         "restrictfilenames": False,
         "windowsfilenames": False,
         "trim_file_name": 150,
-        "http_headers": {
-            "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"),
-        },
+        # NO hardcoded User-Agent (was Chrome/125, frozen in 2024): a stale
+        # UA over Python's TLS stack is itself a fingerprint mismatch.
+        # yt-dlp's own maintained default headers are used instead, and
+        # curl-cffi impersonation (see `impersonate` below) sends a matched
+        # UA+TLS profile when a caller asks for it.
         # Robust, standard yt-dlp selector: best video+audio (any codec/
         # container) merged, falling back to best combined.
         "format": "bv*+ba/b",
@@ -86,6 +101,19 @@ def _ydl_base_opts(chat_id, outtmpl):
         opts["cookiefile"] = ck
     if config.YT_DLP_OPTIONS:
         opts.update(config.YT_DLP_OPTIONS)
+    # Browser impersonation — OPT-IN per caller, never global: yt-dlp warns
+    # forcing it on ALL requests hurts download speed/stability (big media
+    # downloads don't need it; Cloudflare-fronted API pages do). The IG
+    # gallery-dl→yt-dlp fallback passes impersonate="chrome". Also picks up
+    # IG_PROXY for that same IG-only path. Requires curl-cffi installed.
+    if impersonate:
+        if _curl_cffi_available():
+            opts["impersonate"] = impersonate
+        else:
+            logger.debug("impersonation requested but curl-cffi missing — continuing without")
+        _igp = os.environ.get("IG_PROXY", "").strip()
+        if _igp:
+            opts["proxy"] = _igp
     # Soft-subtitle embedding (per-chat toggle via /settings → 💬 Subtitles).
     # yt-dlp writes subtitles and FFmpegEmbedSubtitle muxes them into the
     # merged .mp4 as a soft track — Telegram then shows the CC button.
@@ -248,7 +276,7 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
 
 
 def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=None,
-             on_entry_done=None, progress_prefix_fn=None):
+             on_entry_done=None, progress_prefix_fn=None, impersonate=None):
     """Downloads url via yt-dlp into dest_dir, editing the status message
     with progress. format_selector overrides the default "best" pick —
     used by the /yt-family quality picker. Pass "audio" for an
@@ -270,7 +298,7 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
     outtmpl = os.path.join(
         dest_dir,
         "%(playlist_index|)s%(playlist_index& - |)s%(title).150B [%(id)s].%(ext)s")
-    opts = _ydl_base_opts(chat_id, outtmpl)
+    opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate)
 
     if format_selector == "audio":
         opts["format"] = "ba/b"

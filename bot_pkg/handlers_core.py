@@ -244,6 +244,50 @@ def cb_help(client, cq):
     safe_edit(app, cq.message.chat.id, cq.message.id, HELP.get(section, "?"), reply_markup=kb)
 
 
+def _validate_cookie_file(path):
+    """Normalizes + sanity-checks a freshly uploaded Netscape cookies.txt.
+    Returns (valid_rows, warnings:list[str]). Normalizes CRLF→LF in place
+    (Windows-exported files otherwise parse with stray \\r in values).
+    Warns when: no valid tab-separated 7-field rows at all, an Instagram
+    sessionid cookie is absent, or it is expired. Never raises."""
+    warnings = []
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        if raw != text.encode("utf-8", errors="replace"):
+            try:
+                with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(text)
+            except OSError:
+                pass
+    except OSError as e:
+        return 0, [f"couldn't read the file back ({e})"]
+    valid = 0
+    ig_session = None   # expiry epoch of instagram sessionid (0 = session cookie)
+    now = time.time()
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) < 7:
+            continue
+        valid += 1
+        domain, name = fields[0], fields[5]
+        if name == "sessionid" and "instagram.com" in domain:
+            try:
+                ig_session = int(fields[4] or 0)
+            except ValueError:
+                ig_session = 0
+    if valid == 0:
+        warnings.append("⚠️ This doesn't look like a Netscape cookies.txt (no valid tab-separated cookie rows) — yt-dlp/gallery-dl will probably reject it. Export it from the browser again.")
+    elif ig_session is None:
+        warnings.append("⚠️ No Instagram <code>sessionid</code> cookie found — private IG/stories will fail until you export a logged-in instagram.com cookie.")
+    elif ig_session and ig_session <= now:
+        warnings.append("⚠️ The Instagram <code>sessionid</code> in this file is EXPIRED — log in again in the browser and re-export.")
+    return valid, warnings
+
+
 @app.on_message(filters.command("cookie") & Authorized)
 @guarded
 def cmd_cookie(client, message):
@@ -253,11 +297,13 @@ def cmd_cookie(client, message):
         name = parts[1].strip() if len(parts) > 1 else "global"
         path = state.cookie_path(name)
         client.download_media(doc_msg, file_name=path)
+        _nvalid, _warns = _validate_cookie_file(path)
         state.set_pref(message.chat.id, "active_cookie", name)
         state.mirror_cookie(name)   # persist to Drive datastore
-        logger.info(f"chat {message.chat.id} saved cookie profile '{name}'")
+        logger.info(f"chat {message.chat.id} saved cookie profile '{name}' ({_nvalid} valid rows)")
+        warn_txt = ("\n" + "\n".join(_warns)) if _warns else ""
         return message.reply_text(
-            f"🍪 Saved cookie profile <code>{esc(name)}</code> and made it active.\n"
+            f"🍪 Saved cookie profile <code>{esc(name)}</code> and made it active.{warn_txt}\n"
             f"☁️ Mirrored to Drive: <code>AzBotData/cookies/{esc(os.path.basename(path))}</code>")
     if len(parts) > 1:
         name = parts[1].strip()
@@ -1329,7 +1375,14 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
                     for fp in entries:
                         zf.write(fp, os.path.relpath(fp, task_dir))
-                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(os.path.getsize(zpath))}</code>)", force=True)
+                # size/info/done_kb MUST be initialized here: the summary
+                # below reads all three, but `size` was never assigned in
+                # this branch (NameError) and info/done_kb only existed on
+                # the Drive path (UnboundLocalError for Telegram dest).
+                size = os.path.getsize(zpath)
+                info = None
+                done_kb = None
+                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", force=True)
                 if dest == "telegram":
                     uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
                                                 reply_to=file_anchor, task_id=task_id)
@@ -1624,7 +1677,8 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
 
             sub_tid = queue_subprocess_job(client, _MsgShim(), "gallery", url,
                                             dest, zip_output,
-                                            extra_args=extra_args, anchor=file_anchor)
+                                            extra_args=extra_args, folder=folder,
+                                            anchor=file_anchor)
             # Leave an explanatory breadcrumb in THIS status bubble instead
             # of a dead "Queued" message pointing at nothing.
             if sub_tid:
@@ -1772,6 +1826,9 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
             return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
 
         fpath = fix_unknown_ext(fpath)
+        # Per-chat /setname auto-rename template (was never called anywhere).
+        # Applied BEFORE any explicit `| rename` below, which still wins.
+        fpath = state.apply_name_template(chat_id, fpath)
         # WZML-X-style metadata pass: yt-dlp's merge can drop the duration/
         # resolution tags Telegram needs (a missing duration is why uploads
         # showed up as "0 seconds" in the player). Re-tag from ffprobe.
@@ -1938,26 +1995,33 @@ def auto_leech(client, message):
                           message.from_user.id if message.from_user else 0, text):
         return
 
+    # Parse the /m grammar FIRST, then take the URL from the cleaned text.
+    # The old order grabbed the URL from raw text before stripping
+    # "| rename" / "-f <selector>", so "https://x/v|Name" captured "|Name"
+    # inside the URL and 404'd. Same order as cmd_mirror_leech.
+    from .utils import parse_payload, split_ytdlp_format
+    text, ytdlp_format = split_ytdlp_format(text)
+    _links, rename, folder = parse_payload(text)
+
     magnet = config.MAGNET_RE.search(text)
     if magnet:
         logger.info(f"chat {message.chat.id} auto-leech: magnet link")
-        return dispatch_link(client, message, magnet.group(0), "telegram")
+        return dispatch_link(client, message, magnet.group(0).rstrip(").,]>\"'"),
+                             "telegram", rename=rename, folder=folder)
 
-    m = URL_RE.search(text)
-    if not m:
-        return
-    url = m.group(0).rstrip(").,]>\"'")
+    url = _links[0] if _links else None
+    if not url:
+        m = URL_RE.search(text)
+        if not m:
+            return
+        url = m.group(0).rstrip(").,]>\"'")
     logger.info(f"chat {message.chat.id} auto-leech: {url}")
 
-    # Same grammar as /m: "| name" rename and "#folder" Drive routing.
     # Media pages get the quality picker exactly like /l (never a silent
     # degraded 360p download) — but Instagram is checked FIRST and always
     # goes to gallery-dl: instagram.com also sits in YTDLP_AUTO_HOSTS, so
     # without this check the bare paste was shadowed into the yt-dlp
     # picker (which then dies with "No video formats found!").
-    from .utils import parse_payload, split_ytdlp_format
-    _, rename, folder = parse_payload(text)
-    text, ytdlp_format = split_ytdlp_format(text)
     host = _host_of(url)
     # Google Drive hosts route through dispatch_link's Drive branch — they
     # must NEVER reach the yt-dlp picker (a drive.usercontent.google.com

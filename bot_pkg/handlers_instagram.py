@@ -51,15 +51,24 @@ GDL_TUNING_ARGS = [
     "-o", "downloader.part-filter=true",
     "-o", "extractor.retries=6",
     "-o", "extractor.timeout=30",
-    "-o", "extractor.instagram.sleep-request=1.5",
-    "-o", "extractor.sleep-extractor=1.0",
+    # gallery-dl 1.32.x has NO curl-cffi impersonation upstream (verified in
+    # its source — the option does not exist). Its real browser-emulation
+    # knob is `extractor.<cat>.browser=chrome`: gallery-dl then sends the
+    # maintained Chrome header set + Chrome TLS cipher order instead of our
+    # old hardcoded Chrome/125 UA (a stale UA over a Python TLS stack is a
+    # fingerprint mismatch Cloudflare/IG reject with 403 despite cookies).
+    # NOTE the option name is `browser`, NOT `browser-impersonation`.
+    "-o", "extractor.instagram.browser=chrome",
+    "-o", "extractor.instagram.sleep-request=2.5",
+    "-o", "extractor.sleep-extractor=1.5",
     "-o", "extractor.instagram.videos=true",
-    "-o", 'extractor.instagram.headers={"User-Agent": '
-          '"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-          '(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36", '
-          '"Accept-Language": "en-US,en;q=0.9", '
-          '"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}',
 ]
+# Optional residential/ISP proxy for Instagram only (datacenter IPs are the
+# #1 Cloudflare/IG 403 cause): IG_PROXY=http://user:pass@host:port in .env.
+# gallery-dl's config key is `proxy` under the extractor section.
+_ig_proxy = os.environ.get("IG_PROXY", "").strip()
+if _ig_proxy:
+    GDL_TUNING_ARGS += ["-o", f"extractor.instagram.proxy={_ig_proxy}"]
 # Small pacing gap between archive types (posts → reels → stories → …) so a
 # multi-type run doesn't look like one continuous burst of requests to
 # Instagram — same spirit as the older bot's 1s gap between phases.
@@ -488,10 +497,21 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
             skipped = sum(1 for ln in full_log if ln.startswith("# "))
             note = None
             if sent == 0 and downloaded == 0:
-                tail = "\n".join(full_log[-10:])
+                tail = "\n".join(full_log[-12:]).lower()
                 note = "nothing new"
-                if "error" in tail.lower() or "403" in tail or "login" in tail.lower():
-                    note = "fetch failed — may need a fresh cookie"
+                # Order matters: Cloudflare/TLS blocks (403/challenge) are
+                # NOT a cookie problem — blaming the cookie sent users on a
+                # refresh loop while the real cause was IP/TLS reputation.
+                if "cloudflare" in tail or "challenge" in tail or "403" in tail:
+                    note = ("blocked by Cloudflare/403 — check the server IP "
+                            "(IG_PROXY residential proxy helps), curl-cffi, "
+                            "or the cookie's User-Agent match")
+                elif "login" in tail or "401" in tail or "checkpoint" in tail or "cookie" in tail:
+                    note = "login/checkpoint required — refresh cookie (/cookie)"
+                elif "429" in tail or "rate" in tail:
+                    note = "rate-limited by Instagram — wait and retry"
+                elif "error" in tail:
+                    note = "fetch failed — see bot log for gallery-dl output"
             elif sent == 0 and downloaded > 0:
                 note = f"{downloaded} file(s) failed to send"
             per_type[archive_type] = {"downloaded": downloaded, "uploaded": sent,

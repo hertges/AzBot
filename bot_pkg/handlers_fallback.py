@@ -10,7 +10,7 @@ logger = log.get(__name__)
 KNOWN_COMMANDS = [
     "start", "help", "id", "whoami", "m", "l", "zm", "zl", "yt", "y", "ytdl", "ytdlleech", "yl", "ym", "ytm", "ytl",
     "ig", "igm", "igl", "igindex", "igindexes", "directdownload", "ddownload",
-    "torrent", "gallery", "clone",
+    "torrent",
     "zipl", "zipm", "unzip", "unzipl", "unzipm", "unzipmulti",
     "gallery", "g", "galleryl", "gm", "gallerym", "galleryz", "galleryzm",
     "clone", "clonem",
@@ -23,7 +23,7 @@ KNOWN_COMMANDS = [
 ]
 ADMIN_COMMANDS = ["allow", "ban", "cancelall", "ca",
                   "shc", "shexit", "shq", "drivelogin", "addaccount",
-                  "tokenup", "tokenpaste"]
+                  "tokenup", "tokenpaste", "igtoken"]
 
 # These only ever run *after* every real command handler above has had its
 # shot (Pyrogram tries handlers in registration order within a group and

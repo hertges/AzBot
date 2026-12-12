@@ -241,6 +241,15 @@ class LiveDispatcher:
                 with self._scan_lock:
                     self.seen.add(fixed)
             fpath = fixed
+            # Per-chat /setname auto-rename template (prefix/suffix/strip).
+            # Was implemented + configurable but NEVER called anywhere, so
+            # the setting silently did nothing. Renames on disk; the new
+            # name is marked seen so the watcher doesn't re-submit it.
+            renamed = state.apply_name_template(self.chat_id, fpath)
+            if renamed != fpath:
+                with self._scan_lock:
+                    self.seen.add(renamed)
+                fpath = renamed
             # Static .webp: Telegram server-converts small webp documents
             # into STICKERS, and webp can't ride the 10-per-send photo album
             # batching either — together that's why a webp-heavy folder

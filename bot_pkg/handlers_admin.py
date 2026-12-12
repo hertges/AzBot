@@ -9,6 +9,29 @@ from .handlers_core import Authorized, AdminOnly
 from .handlers_shell import register_shell_handlers
 
 
+def _dl_stack_line():
+    """Downloader + TLS-impersonation stack for /stats, so 'is curl-cffi
+    actually installed / which yt-dlp is running' is answerable in chat
+    after a deploy instead of via /sh spelunking."""
+    parts = []
+    try:
+        import yt_dlp.version
+        parts.append(f"yt-dlp {yt_dlp.version.__version__}")
+    except Exception:
+        parts.append("yt-dlp ?")
+    try:
+        import gallery_dl.version
+        parts.append(f"gallery-dl {gallery_dl.version.__version__}")
+    except Exception:
+        parts.append("gallery-dl ?")
+    try:
+        import curl_cffi  # noqa: F401
+        parts.append("curl_cffi ✅")
+    except Exception:
+        parts.append("curl_cffi ❌")
+    return " • ".join(parts)
+
+
 @app.on_message(filters.command("stats") & Authorized)
 @guarded
 def cmd_stats(client, message):
@@ -27,6 +50,8 @@ def cmd_stats(client, message):
         f"🧠 RAM: <code>{rss} MB</code> used by bot\n"
         f"⚡ Crypto: " + ("<b>native (fast)</b>" if _crypto_ok() else "<i>pure-Python fallback — uploads ~2-3x slower!</i>") + "\n"
         f"⚙️ Active: <code>{len(jobs)}</code> | Queued: <code>{state.task_queue.qsize()}</code>\n"
+        f"🧰 Downloaders: <code>{esc(_dl_stack_line())}</code>\n"
+        f"🍪 Cookie profile: <code>{esc(state.get_prefs(message.chat.id).get('active_cookie', 'global'))}</code>\n"
         f"☁️ Drive accounts: <code>{len(config.DRIVE_ACCOUNTS)}</code>"
         + (f" (this chat: <code>{state.get_drive_account(message.chat.id)}</code>)" if config.DRIVE_ACCOUNTS else "")
         + f"\n🏷 Build: <code>{esc(build_info.build_line())}</code>"

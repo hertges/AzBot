@@ -12,7 +12,7 @@ Messaging API, and the only thing kept on disk is IGSID → chat id.
 """
 import textwrap
 
-from pyrogram import filters
+from pyrogram import filters, enums
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from . import config, state, log, ig_token
@@ -98,7 +98,10 @@ def cmd_igtoken(client, message):
     Accepted over DM only: the token is a server credential, and the message is
     deleted the moment it's read so it doesn't linger in chat history.
     """
-    if message.chat.type != "private":
+    # Pyrogram 2.x: chat.type is an enums.ChatType, never the string
+    # "private" — comparing against the string was always True, so
+    # /igtoken rejected every chat including DMs.
+    if message.chat.type != enums.ChatType.PRIVATE:
         return message.reply_text("🔒 Send that in a private chat with me, not in a group.")
 
     parts = (message.text or "").split(maxsplit=1)
@@ -125,9 +128,12 @@ def cmd_igtoken(client, message):
                                   "Nothing was saved.")
     ig_token.save(arg, None, source="tg")
 
-    # A fresh token is worth an immediate DM to the accounts already linked:
-    # otherwise the first message a user sends looks like a broken bot.
-    ok2, why = ig_token.refresh() if "graph.instagram.com" in config.IG_API_HOST else (False, "")
+    # Force a refresh NOW: save() above stores expires_at=None (state
+    # "unknown"), and the watchdog only renews "expiring"/"expired" tokens —
+    # without this the pasted token would silently lapse at Meta's 60-day
+    # wall with no countdown ever shown. A forced refresh exchanges it for
+    # a fresh long-lived token WITH a known expiry.
+    ok2, why = ig_token.refresh(force=True) if "graph.instagram.com" in config.IG_API_HOST else (False, "")
     tail = f"\n🔄 Auto-refresh available: {esc(why)}" if why else ""
     message.reply_text(f"✅ Token saved and verified ({esc(info)}). "
                        f"Instagram DMs will work again.{tail}\n"

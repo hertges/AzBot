@@ -74,8 +74,18 @@ if [ -f requirements.txt ] && [ "$BOOTSTRAP_ONLY" = "0" ]; then
             return 1
         }
         if ! pip_try requirements.txt; then
-            say "retrying without tgcrypto (no C compiler on host)..."
-            grep -vi '^tgcrypto' requirements.txt > /tmp/req-notgc.txt
+            say "retrying without tgcrypto/curl-cffi (no compiler/wheel on host)..."
+            # Strip tgcrypto + curl-cffi (incl. the yt-dlp[..curl-cffi] extra):
+            # both are accelerators with pure-Python/code fallbacks, so an
+            # exotic-arch host must not die over them. Core deps stay mandatory.
+            "$PYBIN" - > /tmp/req-notgc.txt <<'PYEOF'
+import re, sys
+t = open('requirements.txt', encoding='utf-8').read()
+t = re.sub(r'(?m)^tgcrypto.*$', '', t)
+t = re.sub(r'(?m)^curl-cffi.*$', '', t)
+t = t.replace('yt-dlp[default,curl-cffi]', 'yt-dlp')
+sys.stdout.write(t)
+PYEOF
             pip_try /tmp/req-notgc.txt || { tail -20 "$PIPLOG"; rm -f "$PIPLOG" /tmp/req-notgc.txt; die "pip install failed"; }
             rm -f /tmp/req-notgc.txt
         fi

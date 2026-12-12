@@ -274,30 +274,44 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     os.makedirs(task_dir, exist_ok=True)
     disp = None
     try:
-        if not shutil.which("gallery-dl"):
+        # Shared-media attachments (in-app share button) arrive as signed
+        # CDN URLs (scontent-*.cdninstagram.com / lookaside.fbsbx.com /
+        # fbcdn) — gallery-dl can't do anything with a raw CDN link, but a
+        # direct download takes the file as-is.
+        is_cdn_attachment = (
+            kind == "attachment"
+            and any(h in url for h in ("cdninstagram.com", "fbsbx.com", "fbcdn.net")))
+        if not is_cdn_attachment and not shutil.which("gallery-dl"):
             return throttled_edit(client, chat_id, msg_id,
                                   "❌ <code>gallery-dl</code> isn't installed on this host.",
                                   force=True)
 
-        args = ["gallery-dl", "--dest", task_dir] + GDL_TUNING_ARGS
-        cookie = state.active_cookie_file(chat_id)
-        if cookie:
-            args += ["--cookies", cookie]
-        args.append(url)
-
         disp = LiveDispatcher(client, chat_id, msg_id, task_dir, "telegram",
                               task_id=task_id, quiet=True,
                               caption_prefix=LABEL.get(kind, "📷"))
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                universal_newlines=True, bufsize=1, start_new_session=True)
-        state.attach_proc(task_id, proc)
         tail = []
-        for line in iter(proc.stdout.readline, ""):
-            if state.is_cancelled(task_id):
-                break
-            tail.append(line.rstrip())
-            tail = tail[-15:]
-        proc.wait()
+        if is_cdn_attachment:
+            try:
+                from . import engine as _engine
+                _engine.download_direct(url, chat_id, msg_id, task_id, client, task_dir)
+            except Exception as e:
+                logger.warning(f"[{task_id}] CDN attachment direct download failed: {e}")
+                tail.append(f"direct download failed: {e}")
+        else:
+            args = ["gallery-dl", "--dest", task_dir] + GDL_TUNING_ARGS
+            cookie = state.active_cookie_file(chat_id)
+            if cookie:
+                args += ["--cookies", cookie]
+            args.append(url)
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    universal_newlines=True, bufsize=1, start_new_session=True)
+            state.attach_proc(task_id, proc)
+            for line in iter(proc.stdout.readline, ""):
+                if state.is_cancelled(task_id):
+                    break
+                tail.append(line.rstrip())
+                tail = tail[-15:]
+            proc.wait()
 
         if state.is_cancelled(task_id):
             disp.stop()
@@ -307,7 +321,12 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
         if sent == 0:
             why = "nothing came back"
             log_tail = " ".join(tail).lower()
-            if "login" in log_tail or "401" in log_tail or "cookie" in log_tail:
+            # Cloudflare/TLS blocks first: a 403/challenge is an IP+fingerprint
+            # problem, not a cookie problem (refreshing cookies can't fix it).
+            if "cloudflare" in log_tail or "challenge" in log_tail or "403" in log_tail:
+                why = ("blocked by Cloudflare/403 — server IP/TLS fingerprint; "
+                       "try IG_PROXY (residential proxy) or check curl-cffi")
+            elif "login" in log_tail or "401" in log_tail or "checkpoint" in log_tail or "cookie" in log_tail:
                 why = "Instagram wants a login — add or refresh a cookie profile with /cookie"
             elif "404" in log_tail or "not found" in log_tail:
                 why = "that link no longer exists, or the account is private"

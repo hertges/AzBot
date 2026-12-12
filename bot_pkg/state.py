@@ -171,7 +171,6 @@ def apply_name_template(chat_id, filepath):
         except OSError:
             pass
     return filepath
-    return True
 
 # ── Instagram index ledger (flat, per user / type) ──────────────────────
 # One file per (username, type) under data/indexes/ — gallery-dl's

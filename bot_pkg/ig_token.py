@@ -187,7 +187,12 @@ def _watch():
     while True:
         try:
             st = state()
-            if st in ("expiring", "expired") and "graph.instagram.com" in config.IG_API_HOST:
+            # "unknown" (no stored expiry — env token, or saved without one)
+            # is included: refresh() with left=None proceeds to exchange it
+            # for a 60-day token WITH a known expiry, instead of lapsing
+            # silently at Meta's wall. (Facebook-Login hosts are gated out
+            # below — they have no refresh endpoint.)
+            if st in ("expiring", "expired", "unknown") and "graph.instagram.com" in config.IG_API_HOST:
                 ok, msg = refresh()
                 if ok:
                     logger.info(f"ig_token: auto-refresh ok — {msg}")
