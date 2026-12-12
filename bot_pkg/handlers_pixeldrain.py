@@ -101,7 +101,9 @@ def _put(path, key, progress):
         data = r.json()
     except Exception:
         data = {}
-    if r.status_code in (200, 201) and data.get("success"):
+    # pixeldrain's PUT answers 201 {"id": ...} with NO "success" field —
+    # requiring success turned every successful upload into `http_201`.
+    if r.status_code in (200, 201) and (data.get("id") or data.get("success")):
         return data
     raise _Err(r.status_code, data)
 

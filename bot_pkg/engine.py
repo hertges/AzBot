@@ -9,7 +9,8 @@ logger = log.get(__name__)
 
 CancelledError = state.CancelledError
 
-ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)\((\d+)%\).*?DL:([\d.]+\w+)")
+# Percentage optional: aria2c omits "(NN%)" during magnet-metadata fetch.
+ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?.*?DL:([\d.]+\w+)")
 
 _ARIA2_UNITS = {"B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3,
                 "TIB": 1024 ** 4, "KB": 1000, "MB": 1000 ** 2,
@@ -126,10 +127,21 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None):
         ]
     return opts
 
-def probe(url, chat_id):
-    """Lightweight metadata-only probe, no download."""
+def probe(url, chat_id, use_cookies=True):
+    """Lightweight metadata-only probe, no download.
+
+    Probing must NOT inherit the "format" selector from _ydl_base_opts:
+    extract_info(download=False) still validates the selector against the
+    format table, and a restricted table (cookie profile, SABR/PO-token
+    checks) makes yt-dlp raise "Requested format is not available" before
+    the caller can inspect/retry the table. Dropping the selector (and
+    tolerating an empty table) lets probe_qualities decide what to do."""
     opts = _ydl_base_opts(chat_id, "%(id)s.%(ext)s")
+    opts.pop("format", None)
+    if not use_cookies:
+        opts.pop("cookiefile", None)
     opts["skip_download"] = True
+    opts["ignore_no_formats_error"] = True
     with YoutubeDL(opts) as ydl:
         return ydl.extract_info(url, download=False)
 
@@ -173,8 +185,8 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
     only low resolutions while a logged-in cookie profile is active
     (cookies commonly pin yt-dlp to a basic client → 360p-only tables),
     it automatically re-probes WITHOUT cookies once."""
-    def _extract():
-        info = probe(url, chat_id)
+    def _extract(use_cookies=True):
+        info = probe(url, chat_id, use_cookies=use_cookies)
         if info.get("_type") == "playlist":
             # first entry that actually HAS formats (entries[0] can be a
             # deleted/private video with none — that used to trip the
@@ -185,7 +197,18 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
                     return e, True
         return info, False
 
-    info, is_playlist = _extract()
+    try:
+        info, is_playlist = _extract()
+    except Exception:
+        # A cookie profile can pin yt-dlp to a client whose extraction
+        # fails outright (no usable formats). One cookie-less retry
+        # before giving up — the same rescue the thin-table path below
+        # applies, just earlier.
+        if not (allow_retry_without_cookies
+                and state.active_cookie_file(chat_id)):
+            raise
+        logger.info("probe failed with active cookie — re-probing without cookies")
+        info, is_playlist = _extract(use_cookies=False)
 
     def build(info):
         formats = [f for f in (info.get("formats") or [])
@@ -242,32 +265,26 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
 
     options = build(info)
 
-    # Thin-table retry: only-low-res + an active cookie profile → try once
-    # more without it before showing a starved menu. This is the classic
-    # reason another bot offers 1080p where we offered 360p.
+    # Thin/empty-table retry: only-low-res (or no video formats at all) +
+    # an active cookie profile → try once more without it before showing
+    # a starved menu. This is the classic reason another bot offers 1080p
+    # where we offered 360p.
     heights = {int(o["label"].split("p", 1)[0]) for o in options[1:]
                if "p" in o["label"] and "🎵" not in o["label"]
                and o["label"].split("p", 1)[0].isdigit()}
-    if (heights
-            and max(heights) <= 480
-            and state.active_cookie_file(chat_id)):
+    has_video_fmt = any(f.get("vcodec") not in (None, "none")
+                        for f in (info.get("formats") or []))
+    if (allow_retry_without_cookies
+            and state.active_cookie_file(chat_id)
+            and (not has_video_fmt or (heights and max(heights) <= 480))):
         logger.info(f"thin format table ({sorted(heights)}) with active cookie — re-probing without cookies")
-        opts = _ydl_base_opts(chat_id, "%(id)s.%(ext)s")
-        opts.pop("cookiefile", None)
-        opts["skip_download"] = True
         try:
-            with YoutubeDL(opts) as ydl:
-                info2 = ydl.extract_info(url, download=False)
-                if info2.get("_type") == "playlist":
-                    for e in (info2.get("entries") or []):
-                        if e and e.get("formats"):
-                            info2 = e
-                            break
+            info2, _ = _extract(use_cookies=False)
             options2 = build(info2)
             h2 = [int(o["label"].split("p", 1)[0]) for o in options2[1:]
                   if "p" in o["label"] and "🎵" not in o["label"]
                   and o["label"].split("p", 1)[0].isdigit()]
-            if h2 and max(h2) > max(heights):
+            if h2 and max(h2) > (max(heights) if heights else 0):
                 return info2.get("title", info.get("title", "video")), options2, is_playlist
         except Exception as e:
             logger.warning(f"cookie-less re-probe failed: {e}")

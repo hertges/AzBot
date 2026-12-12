@@ -760,9 +760,33 @@ def cmd_mirror_leech(client, message):
         reply = message.reply_to_message
         reply_text = (reply.text or reply.caption) if reply else None
         if reply and reply.media:
+            if cmd == "torrent":
+                # "/torrent" replied to an uploaded .torrent FILE (not a
+                # magnet/URL): download the .torrent itself and hand the
+                # local path to aria2c — re-uploading the .torrent file as
+                # media (the generic branch below) would just send the
+                # torrent file back untouched.
+                doc = getattr(reply, "document", None)
+                tname = (getattr(doc, "file_name", "") or "") if doc else ""
+                if tname.lower().endswith(".torrent"):
+                    os.makedirs(config.DOWNLOAD_DIR, exist_ok=True)
+                    tpath = os.path.join(config.DOWNLOAD_DIR,
+                                         f"{new_task_id()}.torrent")
+                    try:
+                        path = client.download_media(reply, file_name=tpath)
+                    except Exception as e:
+                        return message.reply_text(
+                            f"❌ Couldn't download that .torrent file: {esc(str(e)[:140])}")
+                    if not path or not os.path.exists(path):
+                        return message.reply_text("❌ Couldn't download that .torrent file.")
+                    from .handlers_subproc import queue_subprocess_job
+                    return queue_subprocess_job(client, message, "torrent", tname,
+                                                 dest=dest, zip_output=zip_output,
+                                                 extra_args=extra_cli_args,
+                                                 input_file=path)
             # "/m #folder" / "/m | name" as a REPLY to a file: the args
-            # (folder/rename) apply to the re-uploaded media — they used to
-            # be silently dropped here, so #folder mirrored to Drive root.
+            # apply to the re-uploaded media — they used to be silently
+            # dropped here, so #folder mirrored to Drive root.
             return queue_telegram_media_job(client, message, reply, dest, zip_output=zip_output,
                                              rename=rename, folder=folder)
         if reply and reply_text:
@@ -895,7 +919,12 @@ def show_quality_picker(client, message, url, dest, zip_output, rename=None, fol
         # button helps (and a bot restart picks up a newer yt-dlp).
         logger.warning(f"quality probe failed for {url}: {e}")
         from pyrogram.types import InlineKeyboardMarkup as _IKM, InlineKeyboardButton as _IKB
-        kb = _IKM([[_IKB("🔄 Retry", callback_data=f"ytretry:{state.new_retry_token(url, dest, zip_output, rename, folder)}")]])
+        kb = _IKM([[
+            _IKB("⚡ Best-available now",
+                 callback_data=f"ytq:{state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))}:bv*+ba/b"),
+            _IKB("🔄 Retry",
+                 callback_data=f"ytretry:{state.new_retry_token(url, dest, zip_output, rename, folder)}"),
+        ]])
         client.edit_message_text(
             message.chat.id, status.id,
             f"⚠️ Couldn't read this video's formats ({esc(str(e)[:140])}).\n"

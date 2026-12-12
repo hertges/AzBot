@@ -161,15 +161,22 @@ def _poll(client, chat_id, msg_id, before, name_hint, task_id, tok, bridge=None)
         if not bridge:
             return ""
         fid, dname = bridge
+        acct = state.get_drive_account(chat_id)
         if done:
-            ok = drive.delete_file(fid) is not False
+            try:
+                ok = drive.delete_file(fid, account=acct) is not False
+            except Exception as e:
+                # A cleanup failure must not crash the poller before the
+                # result is posted — report it instead.
+                logger.warning(f"upload.am bridge: couldn't delete {fid}: {e}")
+                ok = False
             logger.info(f"upload.am bridge: drive copy {fid} removed={ok}")
             return ("\n🧹 Temporary Drive copy removed."
                     if ok else
                     f"\n⚠️ Couldn't delete the Drive copy <code>{esc(dname)}</code> — "
                     f"it's still in your Drive, private.")
         try:
-            drive.make_public_file(fid, public=False)
+            drive.make_public_file(fid, public=False, account=acct)
             return (f"\n🔒 Drive copy <code>{esc(dname)}</code> kept, but private again.")
         except Exception as e:
             logger.warning(f"upload.am bridge: couldn't re-private {fid}: {e}")
@@ -180,26 +187,26 @@ def _poll(client, chat_id, msg_id, before, name_hint, task_id, tok, bridge=None)
         while time.time() < deadline:
             time.sleep(POLL_EVERY)
             if state.is_cancelled(task_id):
-                return safe_edit(client, chat_id, msg_id,
-                                 "🛑 Stopped checking." + _cleanup(False), force=True)
+                return throttled_edit(client, chat_id, msg_id,
+                                      "🛑 Stopped checking." + _cleanup(False), force=True)
             try:
                 found = _pick_new(before, _root_files(tok))
             except UaError as e:
                 logger.warning(f"upload.am poll: {e.code} — {e}")
                 if KEYS.classify(e.code) == "dead":
                     KEYS.mark_dead(tok, e.code)
-                    return safe_edit(client, chat_id, msg_id,
-                                     f"❌ upload.am rejected the token used for this fetch "
-                                     f"({esc(e.code)}) — the file may still arrive; "
-                                     f"check <code>/ualist</code>." + _cleanup(False), force=True)
+                    return throttled_edit(client, chat_id, msg_id,
+                                          f"❌ upload.am rejected the token used for this fetch "
+                                          f"({esc(e.code)}) — the file may still arrive; "
+                                          f"check <code>/ualist</code>." + _cleanup(False), force=True)
                 continue
             if found:
                 name, size, link = _describe(found)
                 state.drop_job(task_id)
-                return safe_edit(client, chat_id, msg_id,
-                                 f"✅ <b>Fetched by upload.am</b>\n"
-                                 f"📄 <code>{esc(name)}</code> — {fmtsz(size)}\n"
-                                 f"🔗 {link}" + _cleanup(True), force=True)
+                return throttled_edit(client, chat_id, msg_id,
+                                      f"✅ <b>Fetched by upload.am</b>\n"
+                                      f"📄 <code>{esc(name)}</code> — {fmtsz(size)}\n"
+                                      f"🔗 {link}" + _cleanup(True), force=True)
             now = time.time()
             if now - last > 60:
                 last = now
@@ -207,10 +214,21 @@ def _poll(client, chat_id, msg_id, before, name_hint, task_id, tok, bridge=None)
                                f"⏳ upload.am is still fetching <code>{esc(name_hint[:60])}</code>…\n"
                                f"<i>{int((deadline - now) // 60)} min before I stop checking.</i>")
         state.drop_job(task_id)
-        safe_edit(client, chat_id, msg_id,
-                  f"⌛ Stopped waiting for <code>{esc(name_hint[:60])}</code>.\n"
-                  "The fetch may still finish — check <code>/ualist</code> in a few minutes, "
-                  "or the failure email if it died." + _cleanup(False), force=True)
+        throttled_edit(client, chat_id, msg_id,
+                       f"⌛ Stopped waiting for <code>{esc(name_hint[:60])}</code>.\n"
+                       "The fetch may still finish — check <code>/ualist</code> in a few minutes, "
+                       "or the failure email if it died." + _cleanup(False), force=True)
+    except Exception as e:
+        # The poller runs in a bare thread: an uncaught error here used to
+        # die silently and leave "still fetching…" on screen forever.
+        logger.exception(f"upload.am poll crashed for {task_id}: {e}")
+        try:
+            safe_edit(client, chat_id, msg_id,
+                      f"❌ upload.am poll failed ({esc(str(e)[:140])}).\n"
+                      f"The file may still arrive — check <code>/ualist</code>."
+                      + _cleanup(False))
+        except Exception:
+            logger.exception(f"upload.am poll crash-report also failed for {task_id}")
     finally:
         state.drop_job(task_id)
 
@@ -242,7 +260,8 @@ def _start_fetch(client, message, url, name_hint, status, bridge=None):
         }.get(e.code, str(e))
         if bridge:
             try:
-                drive.delete_file(bridge[0])
+                drive.delete_file(bridge[0],
+                                  account=state.get_drive_account(message.chat.id))
                 hint += "\n🧹 Temporary Drive copy deleted."
             except Exception as ex:
                 logger.warning(f"upload.am bridge: cleanup failed for {bridge[0]}: {ex}")
@@ -267,7 +286,7 @@ def _bridge_via_drive(client, message, reply):
     Drive supplies it: upload privately → publish the direct-download URL →
     queue the fetch → delete the copy when upload.am has it (or make it private
     again if the fetch never lands). The copy is public for the fetch only."""
-    if not drive.get_service():
+    if not drive.get_service(state.get_drive_account(message.chat.id)):
         return message.reply_text(
             "🚫 upload.am can only fetch a URL, and Drive isn't configured, so "
             "there's no way to give it this file.\n\n"
@@ -298,16 +317,19 @@ def _bridge_via_drive(client, message, reply):
                              "❌ This chat's cloud target is an rclone remote, which can't "
                              "issue a public link. Switch to Drive in /settings.")
         fid = info["id"]
+        acct = state.get_drive_account(message.chat.id)
 
-        if drive.make_public_file(fid, public=True) is not True:
-            drive.delete_file(fid)
+        if drive.make_public_file(fid, public=True, account=acct) is not True:
+            drive.delete_file(fid, account=acct)
             return safe_edit(client, message.chat.id, status.id,
                              "❌ Couldn't make the Drive copy public, so upload.am can't "
                              "reach it. Copy deleted.")
 
         # Direct-download URL, not the /view page: upload.am must receive the
-        # bytes, and the view page is HTML.
-        url = f"https://drive.google.com/uc?export=download&id={fid}"
+        # bytes, and the view page is HTML. The drive.google.com/uc form
+        # serves a virus-scan warning PAGE for larger files; the
+        # usercontent host with confirm=t serves the bytes directly.
+        url = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
         safe_edit(client, message.chat.id, status.id,
                   f"📤 Asking upload.am to fetch <code>{esc(name[:60])}</code> from the "
                   f"temporary Drive copy…")

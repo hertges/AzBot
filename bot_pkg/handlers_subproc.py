@@ -11,7 +11,10 @@ from .handlers_core import Authorized, cancel_kb
 
 logger = log.get(__name__)
 
-ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)\((\d+)%\).*?DL:([\d.]+\w+)")
+# Percentage is OPTIONAL: while aria2c fetches magnet metadata it prints
+# "[#abc 0B/0B CN:8 DL:0B]" with no "(NN%)" — requiring it made the whole
+# metadata phase invisible.
+ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?.*?DL:([\d.]+\w+)")
 ETA_RE = re.compile(r"ETA:(\S+)")
 
 
@@ -108,10 +111,20 @@ def cmd_subprocess(client, message):
 
 
 def queue_subprocess_job(client, message, cmd, url, dest="telegram", zip_output=False,
-                         extra_args=None, folder=None, anchor=None):
+                         extra_args=None, folder=None, anchor=None, input_file=None):
+    # input_file — a local .torrent downloaded from a replied Telegram file;
+    # aria2c reads it directly and the job deletes it when done.
+    def _drop_input():
+        if input_file:
+            try:
+                os.remove(input_file)
+            except OSError:
+                pass
     if cmd == "gallery" and dest == "drive" and not drive.enabled():
+        _drop_input()
         return message.reply_text("❌ Drive isn't configured on this bot.")
     if not state.ensure_free(config.MIN_FREE_MB):
+        _drop_input()
         return message.reply_text("❌ Disk full, try again later.")
     task_id = new_task_id()
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
@@ -126,13 +139,14 @@ def queue_subprocess_job(client, message, cmd, url, dest="telegram", zip_output=
     state.task_queue.put((run_subprocess_job,
                            (client, message.chat.id, status.id, cmd, url, task_id, message.id,
                             dest, zip_output, extra_args, folder,
-                            anchor if anchor is not None else file_anchor(message))))
+                            anchor if anchor is not None else file_anchor(message),
+                            input_file)))
     return task_id   # callers (e.g. the leech-job IG handoff) show which job took over
 
 
 def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                        dest="telegram", zip_output=False, extra_args=None, folder=None,
-                       file_anchor=None):
+                       file_anchor=None, input_file=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     cookie_file = state.active_cookie_file(chat_id)
@@ -149,7 +163,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         task_id=task_id, folder=folder)
     full_log = []
     try:
-        args = _build_args(cmd, url, task_dir, cookie_file, extra_args)
+        args = _build_args(cmd, input_file or url, task_dir, cookie_file, extra_args)
         # Only attach --download-archive for gallery when it's NOT a single
         # Instagram post/reel (else re-leeching the same post/reel downloads
         # 0 items via the archive ledger and errors "❌ Nothing downloaded"),
@@ -202,14 +216,22 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                 now = time.time()
                 if now - last_edit < 3:
                     continue
+                m = ARIA2_PROGRESS_RE.search(line) if cmd == "torrent" else None
+                if cmd == "torrent" and not m:
+                    # aria2c's 1s summary block starts with header lines
+                    # ("*** Download Progress Summary ***", blanks) BEFORE
+                    # the "[#… DL:…]" line. Burning the 3s cooldown on the
+                    # header skipped the progress line every single block —
+                    # last_edit may only be set once a line actually matched.
+                    continue
                 last_edit = now
-                m = ARIA2_PROGRESS_RE.search(line)
                 if m and cmd == "torrent":
                     done, total, pct, spd = m.groups()
+                    pct_val = float(pct) if pct is not None else 0.0
                     eta_m = ETA_RE.search(line)
                     eta = eta_m.group(1) if eta_m else "?"
                     throttled_edit(client, chat_id, msg_id,
-                                    f"⬇️ Torrent\n{bar(float(pct), 100)}\n<code>{esc(done)}/{esc(total)}</code> • {esc(spd)}/s • ETA {esc(eta)}",
+                                    f"⬇️ Torrent\n{bar(pct_val, 100)}\n<code>{esc(done)}/{esc(total)}</code> • {esc(spd)}/s • ETA {esc(eta)}",
                                     markup=cancel_kb(task_id))
                 elif cmd == "gallery":
                     # gallery-dl emits NO percentage (total unknown), so a
@@ -403,6 +425,11 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         logger.exception(f"[{task_id}] /{cmd} job failed")
         throttled_edit(client, chat_id, msg_id, f"❌ <code>{esc(str(e)[:300])}</code>", force=True)
     finally:
+        if input_file:
+            try:
+                os.remove(input_file)
+            except OSError:
+                pass
         if disp is not None:
             # stop() is a no-op when finalize() already stopped it — but on
             # an error exit (no finalize) the watcher thread would otherwise
