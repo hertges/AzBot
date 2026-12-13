@@ -28,6 +28,7 @@ Errors you can hit, and what happens:
 """
 import os
 import shutil
+import threading
 import time
 from urllib.parse import quote
 
@@ -38,7 +39,7 @@ from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 from . import config, state, log
 from .core import app
 from .keyring import Keyring
-from .utils import bar, esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit
+from .utils import bar, esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit, cancel_kb
 
 logger = log.get(__name__)
 
@@ -61,6 +62,13 @@ class UploadError(Exception):
 
 def _fallback_on():
     return (os.environ.get("PIXELDRAIN_FALLBACK", "1") or "1").strip() not in ("0", "false", "no")
+
+
+# Duplicate-upload guard: (chat_id, source message id) -> task_id, so the
+# same file can't be /px-uploaded twice at once (two status messages, two
+# pixeldrain copies). Released in cmd_px's finally.
+_px_active = {}
+_px_lock = threading.Lock()
 
 
 class _ProgressFile:
@@ -246,17 +254,28 @@ def cmd_px(client, message):
             "or re-enable the fallback host.")
 
     task_id = new_task_id()
+    _dup_key = (message.chat.id, reply.id)
+    with _px_lock:
+        if _dup_key in _px_active:
+            return message.reply_text("⏳ That file is already being uploaded — wait for it to finish.")
+        _px_active[_dup_key] = task_id
     work = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(work, exist_ok=True)
-    status = message.reply_text("⬇️ Fetching the file from Telegram…")
+    status = message.reply_text("⬇️ Fetching the file from Telegram…", reply_markup=cancel_kb(task_id))
+    state.register_job(task_id, message.chat.id, status.id, "pixeldrain", work)
     try:
-        path = client.download_media(reply, file_name=os.path.join(work, ""))
+        def _dl_prog(_cur, _tot):
+            if state.is_cancelled(task_id):
+                raise state.CancelledError("cancelled by user")
+        path = client.download_media(reply, file_name=os.path.join(work, ""), progress=_dl_prog)
         if not path:
             return safe_edit(client, message.chat.id, status.id, "❌ Couldn't download that file.")
         name, size = os.path.basename(path), os.path.getsize(path)
         last = [0.0]
 
         def prog(done, total):
+            if state.is_cancelled(task_id):
+                raise state.CancelledError("cancelled by user")
             now = time.time()
             if now - last[0] < 1.5 and done < total:
                 return
@@ -275,9 +294,15 @@ def cmd_px(client, message):
         # timer for this message first — with safe_edit the delayed 100%
         # bar timer fired 1-3s later and overwrote this link.
         throttled_edit(client, message.chat.id, status.id, "\n".join(lines), force=True)
+    except state.CancelledError:
+        throttled_edit(client, message.chat.id, status.id, "🛑 Cancelled.", force=True)
     except UploadError as e:
-        throttled_edit(client, message.chat.id, status.id, f"❌ {esc(e)}", force=True)
+        _msg = "🛑 Cancelled." if state.is_cancelled(task_id) else f"❌ {esc(e)}"
+        throttled_edit(client, message.chat.id, status.id, _msg, force=True)
     finally:
+        state.drop_job(task_id)
+        with _px_lock:
+            _px_active.pop(_dup_key, None)
         shutil.rmtree(work, ignore_errors=True)
 
 

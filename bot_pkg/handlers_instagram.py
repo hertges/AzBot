@@ -59,6 +59,8 @@ GDL_TUNING_ARGS = [
     # fingerprint mismatch Cloudflare/IG reject with 403 despite cookies).
     # NOTE the option name is `browser`, NOT `browser-impersonation`.
     "-o", "extractor.instagram.browser=chrome",
+    # Never let gallery-dl write its (possibly stripped) jar back anywhere.
+    "-o", "extractor.cookies-update=false",
     "-o", "extractor.instagram.sleep-request=2.5",
     "-o", "extractor.sleep-extractor=1.5",
     "-o", "extractor.instagram.videos=true",
@@ -318,10 +320,11 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
     post instead of a reply or a General-topic orphan."""
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
-    # Per-job merged cookie copy next to task_dir (gallery-dl writes back
-    # to its cookie file — never hand it a master profile path).
-    cookie_file = state.write_merged_cookie(
-        chat_id, os.path.join(config.DOWNLOAD_DIR, f".cookies-{task_id}.txt"))
+    # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
+    # the master profile (gallery-dl writes back to its cookie file).
+    import contextlib as _ctx
+    _ck_stack = _ctx.ExitStack()
+    cookie_file = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
     t_start = time.time()
     icon = {"posts": "📸", "stories": "📖", "reels": "🎬",
             "highlights": "⭐", "tagged": "🏷️"}
@@ -604,10 +607,6 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
             # no-op when finalize() already stopped it; on an error exit the
             # watcher thread would otherwise spin forever over a deleted dir
             disp.stop()
-        if cookie_file:
-            try:
-                os.remove(cookie_file)
-            except OSError:
-                pass
+        _ck_stack.close()
         state.drop_job(task_id)
         shutil.rmtree(task_dir, ignore_errors=True)

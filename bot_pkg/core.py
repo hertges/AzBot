@@ -194,7 +194,7 @@ def start():
     from . import (handlers_core, handlers_admin, handlers_shell, handlers_subproc,
                    handlers_instagram, handlers_drive, handlers_zip,
                    handlers_driveauth, handlers_pixeldrain, handlers_uploadam,
-                   handlers_directdownload, ig_webhook, ig_token,
+                   handlers_directdownload, ig_webhook, ig_token, handlers_seedr,
                    handlers_fallback)  # noqa: F401
     # handlers_fallback MUST be imported last: it owns the catch-all
     # `^/\w+` "unknown command" reply, and Pyrogram stops at the first
@@ -249,6 +249,7 @@ def start():
                 BotCommand("unzipm", "Extract archive → Drive"),
                 BotCommand("unzipmulti", "Collect multi-part archive & extract"),
                 BotCommand("zipmulti", "Collect files/links → one zip"),
+                BotCommand("zipmultim", "Collect files/links → zip to Drive"),
                 BotCommand("drive", "Browse & manage Google Drive"),
                 BotCommand("drivesearch", "Search files in Google Drive"),
                 BotCommand("px", "Reply to a file → pixeldrain public link"),

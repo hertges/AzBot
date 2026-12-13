@@ -1,4 +1,4 @@
-﻿import os, re, time, shutil, subprocess, threading
+import os, re, time, shutil, subprocess, threading
 
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -83,7 +83,10 @@ def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
         from .handlers_instagram import GDL_TUNING_ARGS
         args = ["gallery-dl", "--dest", task_dir] + list(GDL_TUNING_ARGS)
         if cookie_file:
-            args += ["--cookies", cookie_file]
+            # cookies-update=false: gallery-dl must not write its jar back
+            # (the per-job temp file would survive anyway, but suppress the
+            # write so a stripped session can't poison the in-job file).
+            args += ["--cookies", cookie_file, "-o", "extractor.cookies-update=false"]
         if extra_args:
             args += list(extra_args)
         args.append(url)
@@ -91,9 +94,12 @@ def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
     if cmd == "clone":
         args = ["wget", "--mirror", "--convert-links", "--adjust-extension",
                 "--page-requisites", "--no-parent", "-e", "robots=off",
-                "-P", task_dir, url]
+                "-P", task_dir]
+        if cookie_file:
+            args += ["--load-cookies", cookie_file]
         if extra_args:
             args += list(extra_args)
+        args.append(url)
         return args
     return []
 
@@ -205,11 +211,13 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                        file_anchor=None, input_file=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
-    # Merged jar as a per-job temp copy NEXT TO task_dir (never the master
-    # profile path — gallery-dl/aria2c write back to their cookie file,
-    # and inside task_dir the dispatcher would upload it as a download).
-    cookie_file = state.write_merged_cookie(
-        chat_id, os.path.join(config.DOWNLOAD_DIR, f".cookies-{task_id}.txt"))
+    # Per-job temp cookie file via ExitStack (same lifetime as this job):
+    # system-temp 0o600 file, never the master profile (tools write their
+    # jar back) and never inside task_dir (dispatcher would upload it).
+    # Cookies apply to ALL THREE tools incl. torrent (--load-cookies).
+    import contextlib as _ctx
+    _ck_stack = _ctx.ExitStack()
+    cookie_file = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
     # per-URL download-archive ledger (IG-index mechanism, generic): mounted
     # by _build_args for gallery jobs; mirrored to Drive after the run so it
     # survives redeploys — re-running the same URL fetches only NEW items.
@@ -227,164 +235,189 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         task_id=task_id, folder=folder, watch=(cmd != "torrent"))
     full_log = []
     try:
-        args = _build_args(cmd, input_file or url, task_dir, cookie_file, extra_args)
-        # Only attach --download-archive for gallery when it's NOT a single
-        # Instagram post/reel (else re-leeching the same post/reel downloads
-        # 0 items via the archive ledger and errors "❌ Nothing downloaded"),
-        # and the user didn't already pass --download-archive in extra_args.
-        from .handlers_instagram import POST_RE as _IG_POST_RE
-        if cmd == "gallery" and not _IG_POST_RE.search(url) and "--download-archive" not in (extra_args or []):
-            args += ["--download-archive", archive_db]
-        if not shutil.which(args[0]):
-            return throttled_edit(client, chat_id, msg_id,
-                                   f"❌ <code>{esc(args[0])}</code> isn't installed on this host.", force=True)
-
-        logger.info(f"[{task_id}] /{cmd} starting — {url} (dest={dest}, zip={zip_output})")
-        throttled_edit(client, chat_id, msg_id, f"⬇️ <code>/{esc(cmd)}</code>…\n<code>{esc(url[:60])}</code>",
-                       markup=cancel_kb(task_id), force=True)
-        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 universal_newlines=True, bufsize=1, start_new_session=True)
-        state.attach_proc(task_id, proc)
-
-        last_activity = [time.time()]
-        stalled = threading.Event()
-
-        def _watchdog():
-            while proc.poll() is None:
-                if state.is_cancelled(task_id):
-                    return
-                if time.time() - last_activity[0] > config.STALL_TIMEOUT_S:
-                    stalled.set()
-                    logger.warning(f"[{task_id}] /{cmd} stalled — no output for {config.STALL_TIMEOUT_S}s, stopping")
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=5)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                    return
-                time.sleep(5)
-
-        threading.Thread(target=_watchdog, daemon=True).start()
-
-        last_edit = 0.0
-        last_walk = [0.0]
-        t_start = time.time()
-        torrent_name = ""
-        try:
-            for line in iter(proc.stdout.readline, ""):
-                last_activity[0] = time.time()
-                if state.is_cancelled(task_id):
-                    break
-                full_log.append(line.rstrip())
-                now = time.time()
-                if cmd == "torrent":
-                    # FILE: lines sit OUTSIDE the summary blocks — capture
-                    # them regardless of the edit throttle so the status
-                    # card can show the torrent/file name.
-                    fm = FILE_RE.match(line)
-                    if fm:
-                        torrent_name = os.path.basename(fm.group(1).strip())
-                        continue
-                if now - last_edit < 3:
-                    continue
-                m = ARIA2_PROGRESS_RE.search(line) if cmd == "torrent" else None
-                if cmd == "torrent" and not m:
-                    # aria2c's summary block starts with header lines
-                    # ("*** Download Progress Summary ***", blanks) BEFORE
-                    # the "[#… DL:…]" line. Burning the 3s cooldown on the
-                    # header skipped the progress line every single block —
-                    # last_edit may only be set once a line actually matched.
-                    continue
-                last_edit = now
-                if cmd == "torrent":
-                    done, total, pct, cn, sd, dl_spd, ul_spd = m.groups()
-                    eta_m = ETA_RE.search(line)
-                    eta = eta_m.group(1) if eta_m else "—"
-                    elapsed = fmt_time(int(now - t_start))
-                    is_meta = total == "0B" and pct is None
-                    stage = ("🧲 <b>Fetching magnet metadata…</b>" if is_meta
-                             else "⬇️ <b>Torrent Downloading</b>")
-                    name_line = f"📄 <code>{esc(torrent_name[:80])}</code>\n" if torrent_name else ""
-                    pct_val = float(pct) if pct is not None else 0.0
-                    throttled_edit(
+        seedr_ran = False
+        if cmd == "torrent":
+            from . import seedr_driver
+            _tmode = state.get_torrent_mode(chat_id)
+            _use_seedr = (_tmode == "seedr") or (_tmode == "auto" and seedr_driver.enabled())
+            if _use_seedr:
+                if not seedr_driver.enabled():
+                    return throttled_edit(
                         client, chat_id, msg_id,
-                        f"{stage}\n{name_line}"
-                        f"{bar(pct_val, 100)}\n"
-                        f"📦 <code>{esc(done)} / {esc(total)}</code>\n"
-                        f"⬇️ <code>{esc(dl_spd)}/s</code> • ⬆️ <code>{esc(ul_spd or '0B')}/s</code>\n"
-                        f"🌱 Seeds: <code>{sd or '0'}</code> • 👥 Peers: <code>{cn or '0'}</code>\n"
-                        f"⏳ ETA: <code>{esc(eta)}</code> • ⏱ <code>{esc(elapsed)}</code>",
-                        markup=cancel_kb(task_id),
+                        "❌ Torrent mode is set to <b>Seedr</b>, but no Seedr account is logged in. "
+                        "Run <code>/seedrlogin</code> or switch to <b>aria2</b> in <code>/settings</code>.",
+                        force=True,
                     )
-                elif cmd == "gallery":
-                    # gallery-dl emits NO percentage (total unknown), so a
-                    # fake bar would lie — show a live count+size tracker
-                    # straight from the download dir instead (cheap walk).
-                    if time.time() - last_walk[0] < 3:
-                        continue
-                    last_walk[0] = time.time()
-                    # DISK BACKPRESSURE: when Drive-upload (1 concurrent)
-                    # lags the downloader, the backlog eats disk. If free
-                    # space is critical, PAUSE progress polling (the
-                    # process keeps running; this loop just stops
-                    # pretending everything is fine) and keep warning until
-                    # the upload side drains enough of the backlog. Killing
-                    # the job would waste hours of fetch work; waiting is
-                    # correct because uploads delete files as they go.
-                    waited = 0
-                    while (state.disk_free_mb() < config.MIN_FREE_MB
-                           and not state.is_cancelled(task_id)):
-                        waited += 5
-                        # keep the stall watchdog fed while we pause —
-                        # gallery-dl blocking on a full pipe is intended
-                        # backpressure, not a stall
-                        last_activity[0] = time.time()
-                        if waited % 30 == 5:
-                            throttled_edit(client, chat_id, msg_id,
-                                           f"⏸️ Disk almost full ({state.disk_free_mb()} MB free) — "
-                                           f"waiting for uploads to drain the backlog…",
-                                           markup=cancel_kb(task_id), force=True)
-                        time.sleep(5)
-                    n_files, n_bytes = 0, 0
-                    for r, _, fs in os.walk(task_dir):
-                        for f in fs:
+                try:
+                    seedr_driver.download_via_seedr(
+                        client, chat_id, msg_id, input_file or url, task_id, task_dir,
+                        progress_edit_fn=lambda txt, force=False: throttled_edit(
+                            client, chat_id, msg_id, txt, markup=cancel_kb(task_id), force=force
+                        ),
+                        cancel_kb_fn=cancel_kb,
+                    )
+                except state.CancelledError:
+                    return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+                seedr_ran = True
+        if not seedr_ran:
+            args = _build_args(cmd, input_file or url, task_dir, cookie_file, extra_args)
+            # Only attach --download-archive for gallery when it's NOT a single
+            # Instagram post/reel (else re-leeching the same post/reel downloads
+            # 0 items via the archive ledger and errors "❌ Nothing downloaded"),
+            # and the user didn't already pass --download-archive in extra_args.
+            from .handlers_instagram import POST_RE as _IG_POST_RE
+            if cmd == "gallery" and not _IG_POST_RE.search(url) and "--download-archive" not in (extra_args or []):
+                args += ["--download-archive", archive_db]
+            if not shutil.which(args[0]):
+                return throttled_edit(client, chat_id, msg_id,
+                                       f"❌ <code>{esc(args[0])}</code> isn't installed on this host.", force=True)
+
+            logger.info(f"[{task_id}] /{cmd} starting — {url} (dest={dest}, zip={zip_output})")
+            throttled_edit(client, chat_id, msg_id, f"⬇️ <code>/{esc(cmd)}</code>…\n<code>{esc(url[:60])}</code>",
+                           markup=cancel_kb(task_id), force=True)
+            proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     universal_newlines=True, bufsize=1, start_new_session=True)
+            state.attach_proc(task_id, proc)
+
+            last_activity = [time.time()]
+            stalled = threading.Event()
+
+            def _watchdog():
+                while proc.poll() is None:
+                    if state.is_cancelled(task_id):
+                        return
+                    if time.time() - last_activity[0] > config.STALL_TIMEOUT_S:
+                        stalled.set()
+                        logger.warning(f"[{task_id}] /{cmd} stalled — no output for {config.STALL_TIMEOUT_S}s, stopping")
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=5)
+                        except Exception:
                             try:
-                                n_bytes += os.path.getsize(os.path.join(r, f))
-                                n_files += 1
-                            except OSError:
+                                proc.kill()
+                            except Exception:
                                 pass
-                    last = line.strip()[:120]
-                    throttled_edit(client, chat_id, msg_id,
-                                   f"🖼️ gallery-dl — 📥 <b>{n_files}</b> file(s) • {fmtsz(n_bytes)}"
-                                   + (f"\n<code>{esc(last)}</code>" if last else ""),
-                                   markup=cancel_kb(task_id))
-                elif cmd == "clone":
-                    throttled_edit(client, chat_id, msg_id, f"🌐 Mirroring…\n<code>{esc(line.strip()[:120])}</code>",
-                                    markup=cancel_kb(task_id))
-        except (AttributeError, ValueError):
-            pass  # stdout closed by /cancel teardown — expected
+                        return
+                    time.sleep(5)
 
-        proc.wait()
-        logger.info(f"[{task_id}] /{cmd} process exited with code {proc.returncode}")
+            threading.Thread(target=_watchdog, daemon=True).start()
 
-        if stalled.is_set():
-            if disp:
-                disp.stop()
-            mins = config.STALL_TIMEOUT_S // 60
-            return throttled_edit(
-                client, chat_id, msg_id,
-                f"⏱️ Stopped — no progress for {mins} minutes. The site/tracker may be "
-                f"unresponsive, blocking automated access, or (for torrents) has no peers.",
-                force=True,
-            )
+            last_edit = 0.0
+            last_walk = [0.0]
+            t_start = time.time()
+            torrent_name = ""
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    last_activity[0] = time.time()
+                    if state.is_cancelled(task_id):
+                        break
+                    full_log.append(line.rstrip())
+                    now = time.time()
+                    if cmd == "torrent":
+                        # FILE: lines sit OUTSIDE the summary blocks — capture
+                        # them regardless of the edit throttle so the status
+                        # card can show the torrent/file name.
+                        fm = FILE_RE.match(line)
+                        if fm:
+                            torrent_name = os.path.basename(fm.group(1).strip())
+                            continue
+                    if now - last_edit < 3:
+                        continue
+                    m = ARIA2_PROGRESS_RE.search(line) if cmd == "torrent" else None
+                    if cmd == "torrent" and not m:
+                        # aria2c's summary block starts with header lines
+                        # ("*** Download Progress Summary ***", blanks) BEFORE
+                        # the "[#… DL:…]" line. Burning the 3s cooldown on the
+                        # header skipped the progress line every single block —
+                        # last_edit may only be set once a line actually matched.
+                        continue
+                    last_edit = now
+                    if cmd == "torrent":
+                        done, total, pct, cn, sd, dl_spd, ul_spd = m.groups()
+                        eta_m = ETA_RE.search(line)
+                        eta = eta_m.group(1) if eta_m else "—"
+                        elapsed = fmt_time(int(now - t_start))
+                        is_meta = total == "0B" and pct is None
+                        stage = ("🧲 <b>Fetching magnet metadata…</b>" if is_meta
+                                 else "⬇️ <b>Torrent Downloading</b>")
+                        name_line = f"📄 <code>{esc(torrent_name[:80])}</code>\n" if torrent_name else ""
+                        pct_val = float(pct) if pct is not None else 0.0
+                        throttled_edit(
+                            client, chat_id, msg_id,
+                            f"{stage}\n{name_line}"
+                            f"{bar(pct_val, 100)}\n"
+                            f"📦 <code>{esc(done)} / {esc(total)}</code>\n"
+                            f"⬇️ <code>{esc(dl_spd)}/s</code> • ⬆️ <code>{esc(ul_spd or '0B')}/s</code>\n"
+                            f"🌱 Seeds: <code>{sd or '0'}</code> • 👥 Peers: <code>{cn or '0'}</code>\n"
+                            f"⏳ ETA: <code>{esc(eta)}</code> • ⏱ <code>{esc(elapsed)}</code>",
+                            markup=cancel_kb(task_id),
+                        )
+                    elif cmd == "gallery":
+                        # gallery-dl emits NO percentage (total unknown), so a
+                        # fake bar would lie — show a live count+size tracker
+                        # straight from the download dir instead (cheap walk).
+                        if time.time() - last_walk[0] < 3:
+                            continue
+                        last_walk[0] = time.time()
+                        # DISK BACKPRESSURE: when Drive-upload (1 concurrent)
+                        # lags the downloader, the backlog eats disk. If free
+                        # space is critical, PAUSE progress polling (the
+                        # process keeps running; this loop just stops
+                        # pretending everything is fine) and keep warning until
+                        # the upload side drains enough of the backlog. Killing
+                        # the job would waste hours of fetch work; waiting is
+                        # correct because uploads delete files as they go.
+                        waited = 0
+                        while (state.disk_free_mb() < config.MIN_FREE_MB
+                               and not state.is_cancelled(task_id)):
+                            waited += 5
+                            # keep the stall watchdog fed while we pause —
+                            # gallery-dl blocking on a full pipe is intended
+                            # backpressure, not a stall
+                            last_activity[0] = time.time()
+                            if waited % 30 == 5:
+                                throttled_edit(client, chat_id, msg_id,
+                                               f"⏸️ Disk almost full ({state.disk_free_mb()} MB free) — "
+                                               f"waiting for uploads to drain the backlog…",
+                                               markup=cancel_kb(task_id), force=True)
+                            time.sleep(5)
+                        n_files, n_bytes = 0, 0
+                        for r, _, fs in os.walk(task_dir):
+                            for f in fs:
+                                try:
+                                    n_bytes += os.path.getsize(os.path.join(r, f))
+                                    n_files += 1
+                                except OSError:
+                                    pass
+                        last = line.strip()[:120]
+                        throttled_edit(client, chat_id, msg_id,
+                                       f"🖼️ gallery-dl — 📥 <b>{n_files}</b> file(s) • {fmtsz(n_bytes)}"
+                                       + (f"\n<code>{esc(last)}</code>" if last else ""),
+                                       markup=cancel_kb(task_id))
+                    elif cmd == "clone":
+                        throttled_edit(client, chat_id, msg_id, f"🌐 Mirroring…\n<code>{esc(line.strip()[:120])}</code>",
+                                        markup=cancel_kb(task_id))
+            except (AttributeError, ValueError):
+                pass  # stdout closed by /cancel teardown — expected
 
-        if state.is_cancelled(task_id):
-            if disp:
-                disp.stop()
-            return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+            proc.wait()
+            logger.info(f"[{task_id}] /{cmd} process exited with code {proc.returncode}")
+
+            if stalled.is_set():
+                if disp:
+                    disp.stop()
+                mins = config.STALL_TIMEOUT_S // 60
+                return throttled_edit(
+                    client, chat_id, msg_id,
+                    f"⏱️ Stopped — no progress for {mins} minutes. The site/tracker may be "
+                    f"unresponsive, blocking automated access, or (for torrents) has no peers.",
+                    force=True,
+                )
+
+            if state.is_cancelled(task_id):
+                if disp:
+                    disp.stop()
+                return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
 
         # ── Single IG post/reel fallback: gallery-dl → yt-dlp ─────────────
         # gallery-dl rides Python's TLS stack; when Cloudflare/IG 403s it
@@ -531,11 +564,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                 os.remove(input_file)
             except OSError:
                 pass
-        if cookie_file:
-            try:
-                os.remove(cookie_file)
-            except OSError:
-                pass
+        _ck_stack.close()
         if disp is not None:
             # stop() is a no-op when finalize() already stopped it — but on
             # an error exit (no finalize) the watcher thread would otherwise

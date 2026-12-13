@@ -1,4 +1,4 @@
-import os, json, re, threading, shutil, time, queue, uuid
+import os, json, re, threading, shutil, time, queue, uuid, contextlib, tempfile
 
 from . import config, log
 
@@ -97,6 +97,27 @@ def get_media_group(chat_id):
 
 def set_media_group(chat_id, value):
     set_pref(chat_id, "media_group", bool(value))
+
+# ── Telegram split size (multi-part uploads) ──────────────────────────────
+def get_split_size_mb(chat_id):
+    try:
+        val = int(get_prefs(chat_id).get("split_size_mb") or 2000)
+    except (TypeError, ValueError):
+        val = 2000
+    return max(10, min(2000, val))
+
+def set_split_size_mb(chat_id, mb):
+    set_pref(chat_id, "split_size_mb", max(10, min(2000, int(mb))))
+
+# ── Torrent engine (aria2c local vs Seedr cloud HTTPS) ────────────────────
+def get_torrent_mode(chat_id):
+    mode = (get_prefs(chat_id).get("torrent_mode") or "auto").lower()
+    return mode if mode in ("auto", "aria2", "seedr") else "auto"
+
+def set_torrent_mode(chat_id, mode):
+    if mode not in ("auto", "aria2", "seedr"):
+        mode = "auto"
+    set_pref(chat_id, "torrent_mode", mode)
 
 # ── Drive account selection (multi-account) ─────────────────────────────
 # Accounts themselves come from env (config.DRIVE_ACCOUNTS). Per chat we
@@ -321,15 +342,102 @@ def active_cookie_file(chat_id):
     return p if os.path.exists(p) else None
 
 
-def merged_cookie_text(chat_id):
-    """Merge ALL saved profiles into one clean Netscape string (the chat's
-    active profile wins on duplicate (domain, name) keys).
+def normalize_cookie_text(raw_text):
+    """Normalize Netscape or JSON cookies into strict Mozilla/Netscape format.
+    Returns (netscape_text_or_None, stats_dict)."""
+    text = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    rows = []
+    now = int(time.time())
+    expired = 0
+    domains = set()
 
-    WZML-X feeds every tool one unified cookies.txt and lets the tool pick
-    matching domains — with a single active profile, an `ig` profile sent
-    to YouTube (or vice versa) matched ZERO cookies. Expired rows are
-    dropped. Returns None when no profile has any usable cookie."""
-    import time as _t
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                data = data.get("cookies") or []
+            if isinstance(data, list):
+                for c in data:
+                    if not isinstance(c, dict) or not c.get("domain") or not c.get("name"):
+                        continue
+                    dom = str(c["domain"]).strip()
+                    inc_sub = "TRUE" if dom.startswith(".") else "FALSE"
+                    path = str(c.get("path") or "/")
+                    sec = "TRUE" if c.get("secure") else "FALSE"
+                    try:
+                        exp = int(float(c.get("expirationDate", c.get("expiry", 0)) or 0))
+                    except (TypeError, ValueError):
+                        exp = 0
+                    prefix = "#HttpOnly_" if c.get("httpOnly") else ""
+                    if exp and exp < now:
+                        expired += 1
+                    domains.add(dom.lstrip("."))
+                    rows.append(
+                        f"{prefix}{dom}\t{inc_sub}\t{path}\t{sec}\t{exp}\t"
+                        f"{str(c['name']).strip()}\t{str(c.get('value') or '')}"
+                    )
+        except Exception:
+            pass
+
+    if not rows:
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            http_only = line.startswith("#HttpOnly_")
+            if line.startswith("#") and not http_only:
+                continue
+            body = line[len("#HttpOnly_"):] if http_only else line
+            parts = body.split("\t")
+            if len(parts) < 7:
+                continue
+            dom, inc_sub, path, sec, exp_s, name = parts[:6]
+            val = "\t".join(parts[6:])
+            dom = dom.strip()
+            inc_sub = "TRUE" if inc_sub.strip().upper() == "TRUE" else "FALSE"
+            sec = "TRUE" if sec.strip().upper() == "TRUE" else "FALSE"
+            try:
+                exp = int(float(exp_s.strip() or 0))
+            except ValueError:
+                exp = 0
+            if exp and exp < now:
+                expired += 1
+            domains.add(dom.lstrip("."))
+            prefix = "#HttpOnly_" if http_only else ""
+            rows.append(f"{prefix}{dom}\t{inc_sub}\t{path}\t{sec}\t{exp}\t{name}\t{val}")
+
+    stats = {"count": len(rows), "expired": expired, "domains": sorted(domains)}
+    if not rows:
+        return None, stats
+    return "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n", stats
+
+
+def normalize_cookie_file(path):
+    """Normalize a cookie file on disk in place. Returns (ok, stats)."""
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return False, {"count": 0, "expired": 0, "domains": []}
+    norm, stats = normalize_cookie_text(raw)
+    if not norm:
+        return False, stats
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(norm)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return True, stats
+
+
+def merged_cookie_text(chat_id):
+    """Merge all saved profiles in COOKIES_DIR into one strict Netscape
+    string (WZML-X unified-jar style: tools pick matching domains).
+    The chat's active profile is applied last so it wins on duplicate
+    (domain, name)."""
     active = get_prefs(chat_id).get("active_cookie", "global")
     try:
         names = list_cookie_profiles()
@@ -339,51 +447,60 @@ def merged_cookie_text(chat_id):
     if active in names:
         ordered.append(active)
     seen = {}
-    now = _t.time()
     for name in ordered:
         p = cookie_path(name)
         try:
             with open(p, "r", encoding="utf-8-sig", errors="replace") as fh:
-                lines = fh.read().replace("\r\n", "\n").replace("\r", "\n").splitlines()
+                norm, _ = normalize_cookie_text(fh.read())
         except OSError:
             continue
-        for raw in lines:
-            line = raw.strip()
-            if not line:
-                continue
-            httponly = line.startswith("#HttpOnly_")
-            if line.startswith("#") and not httponly:
-                continue
-            body = line[len("#HttpOnly_"):] if httponly else line
+        if not norm:
+            continue
+        for line in norm.splitlines()[1:]:
+            http_only = line.startswith("#HttpOnly_")
+            body = line[len("#HttpOnly_"):] if http_only else line
             parts = body.split("\t")
-            if len(parts) < 7:
-                continue
-            try:
-                exp = int(parts[4] or 0)
-            except ValueError:
-                exp = 0
-            if exp and exp <= now:
-                continue
-            seen[(parts[0], parts[5])] = line
+            if len(parts) >= 7:
+                seen[(parts[0], parts[5])] = line
     if not seen:
         return None
     return "# Netscape HTTP Cookie File\n" + "\n".join(seen.values()) + "\n"
 
 
-def write_merged_cookie(chat_id, dest_path):
-    """Write the merged jar to dest_path for subprocess tools (gallery-dl,
-    aria2c — they need a real file). Returns dest_path, or None when there
-    are no cookies. Callers OWN the file: delete it when the job ends
-    (it contains session cookies)."""
-    text = merged_cookie_text(chat_id)
+def has_cookies(chat_id):
+    return bool(merged_cookie_text(chat_id))
+
+
+@contextlib.contextmanager
+def temp_cookie_file(chat_id, use_cookies=True):
+    """Yield a fresh per-job Netscape cookie file path (0o600, in the
+    system temp dir — OUTSIDE task_dir so LiveDispatcher can never upload
+    it, and the master data/cookies/*.txt is never handed to a tool that
+    writes its jar back), or None if no cookies exist. Always deleted.
+    Real files, never StringIO: yt-dlp truncates/writes back to its
+    cookiefile stream on close, so a second YoutubeDL on the same stream
+    reads a mangled/empty jar ("does not look like a Netscape format")."""
+    text = merged_cookie_text(chat_id) if use_cookies else None
     if not text:
-        return None
+        yield None
+        return
+    tf = tempfile.NamedTemporaryFile(
+        mode="w", prefix="azck_", suffix=".txt",
+        encoding="utf-8", newline="\n", delete=False,
+    )
     try:
-        with open(dest_path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        return dest_path
-    except OSError:
-        return None
+        tf.write(text)
+        tf.close()
+        try:
+            os.chmod(tf.name, 0o600)
+        except OSError:
+            pass
+        yield tf.name
+    finally:
+        try:
+            os.remove(tf.name)
+        except OSError:
+            pass
 
 def rename_cookie_profile(chat_id, old_name, new_name):
     old_path, new_path = cookie_path(old_name), cookie_path(new_name)
@@ -437,11 +554,12 @@ def pop_awaiting_input(chat_id):
     return kind, target
 
 # ── /unzipmulti collection session (explicit multi-file unzip) ───────────
-# chat_id -> {"dest": "telegram"/"drive", "folder": ..., "msgs": [(msg), ...],
+# chat_id -> {"dest": "telegram"/"drive", "folder": ...,
+#             "sources": [("msg", Message) | ("url", str)], "bytes": int,
 #             "status_id": int, "ts": float}
-# The user sends/forwards part files as normal messages; each document is
-# collected into "msgs" (driven from auto_leech's pending-input hook via
-# handlers_zip.handle_multi_collect). "✅ Done" starts extraction,
+# The user sends/forwards part files as normal messages OR pastes part
+# links; each is collected (handlers_zip.handle_multi_collect via the
+# media handler + auto_leech's text hook). "✅ Done" starts extraction,
 # "✖ Cancel" aborts. TTL'd so abandoned sessions clean themselves up.
 _unzip_multi = {}
 _unzip_multi_lock = threading.Lock()
@@ -450,8 +568,8 @@ UNZIP_MULTI_TTL = 1800
 def set_unzip_multi(chat_id, dest, folder, status_id):
     with _unzip_multi_lock:
         _unzip_multi[chat_id] = {"dest": dest, "folder": folder,
-                                  "msgs": [], "status_id": status_id,
-                                  "ts": time.time()}
+                                  "sources": [], "bytes": 0,
+                                  "status_id": status_id, "ts": time.time()}
 
 def get_unzip_multi(chat_id):
     with _unzip_multi_lock:
@@ -466,9 +584,21 @@ def add_unzip_multi_part(chat_id, msg):
         s = _unzip_multi.get(chat_id)
         if not s:
             return 0
-        s["msgs"].append(msg)
+        s["sources"].append(("msg", msg))
+        d = getattr(msg, "document", None)
+        if d:
+            s["bytes"] += int(getattr(d, "file_size", 0) or 0)
         s["ts"] = time.time()
-        return len(s["msgs"])
+        return len(s["sources"])
+
+def add_unzip_multi_url(chat_id, url):
+    with _unzip_multi_lock:
+        s = _unzip_multi.get(chat_id)
+        if not s:
+            return 0
+        s["sources"].append(("url", url))
+        s["ts"] = time.time()
+        return len(s["sources"])
 
 def pop_unzip_multi(chat_id):
     with _unzip_multi_lock:
@@ -488,7 +618,8 @@ def set_zip_multi(chat_id, dest, rename, folder, status_id):
     with _zip_multi_lock:
         _zip_multi[chat_id] = {
             "dest": dest, "rename": rename, "folder": folder,
-            "sources": [], "bytes": 0, "status_id": status_id, "ts": time.time(),
+            "sources": [], "bytes": 0, "split_bytes": None,
+            "status_id": status_id, "ts": time.time(),
         }
 
 def get_zip_multi(chat_id):

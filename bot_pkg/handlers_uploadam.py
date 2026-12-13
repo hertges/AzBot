@@ -40,7 +40,7 @@ from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 from . import config, state, log, drive
 from .core import app
 from .keyring import Keyring
-from .utils import esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit
+from .utils import esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit, cancel_kb
 
 logger = log.get(__name__)
 
@@ -337,9 +337,15 @@ def _bridge_via_drive(client, message, reply):
     task_id = new_task_id()
     work = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(work, exist_ok=True)
-    status = message.reply_text("⬇️ Fetching the file from Telegram…")
+    status = message.reply_text("⬇️ Fetching the file from Telegram…", reply_markup=cancel_kb(task_id))
+    # Registered so /stats + the 🛑 button see the staging phase too
+    # (download + Drive upload), not just the upload.am poll afterwards.
+    state.register_job(task_id, message.chat.id, status.id, "uploadam-stage", work)
     try:
-        path = client.download_media(reply, file_name=os.path.join(work, ""))
+        def _dl_prog(_cur, _tot):
+            if state.is_cancelled(task_id):
+                raise state.CancelledError("cancelled by user")
+        path = client.download_media(reply, file_name=os.path.join(work, ""), progress=_dl_prog)
         if not path:
             return safe_edit(client, message.chat.id, status.id, "❌ Couldn't download that file.")
         name = os.path.basename(path)
@@ -375,7 +381,10 @@ def _bridge_via_drive(client, message, reply):
                   f"📤 Asking upload.am to fetch <code>{esc(name[:60])}</code> from the "
                   f"temporary Drive copy…")
         return _start_fetch(client, message, url, name, status, bridge=(fid, name))
+    except state.CancelledError:
+        safe_edit(client, message.chat.id, status.id, "🛑 Cancelled.")
     finally:
+        state.drop_job(task_id)
         shutil.rmtree(work, ignore_errors=True)
 
 

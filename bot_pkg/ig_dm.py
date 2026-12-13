@@ -239,7 +239,7 @@ def handle_event(entry):
         send_ig_message(igsid, "That Telegram account isn't allowed to use this bot.")
         return "chat not authorized"
 
-    if kind in NEEDS_COOKIE and not state.active_cookie_file(chat_id):
+    if kind in NEEDS_COOKIE and not state.has_cookies(chat_id):
         send_ig_message(igsid, "⏳ Stories and highlights need a logged-in Instagram "
                                "session. In Telegram run /cookie and add one, then resend.")
         return "needs cookie"
@@ -273,10 +273,11 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     disp = None
-    # Per-job merged cookie copy next to task_dir (gallery-dl writes back
-    # to its cookie file; inside task_dir the dispatcher would send it).
-    cookie = state.write_merged_cookie(
-        chat_id, os.path.join(config.DOWNLOAD_DIR, f".cookies-{task_id}.txt"))
+    # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
+    # the master profile (gallery-dl writes back), never in task_dir.
+    import contextlib as _ctx
+    _ck_stack = _ctx.ExitStack()
+    cookie = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
     try:
         # Shared-media attachments (in-app share button) arrive as signed
         # CDN URLs (scontent-*.cdninstagram.com / lookaside.fbsbx.com /
@@ -352,10 +353,6 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     finally:
         if disp is not None:
             disp.stop()
-        if cookie:
-            try:
-                os.remove(cookie)
-            except OSError:
-                pass
+        _ck_stack.close()
         state.drop_job(task_id)
         shutil.rmtree(task_dir, ignore_errors=True)

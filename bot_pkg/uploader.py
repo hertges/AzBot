@@ -331,29 +331,41 @@ def _send_one(client, chat_id, fpath, msg_id, caption=None, reply_to=None, task_
     raise RuntimeError("upload kept hitting FloodWait — file was NOT sent")
 
 def upload_to_telegram(client, chat_id, fpath, msg_id, reply_to=None, task_id=None,
-                       video_meta=None, thumb_url=None, caption=None, progress_label=None):
-    """Uploads fpath natively over MTProto (Pyrogram). Files above Telegram's
-    ~2GB cap are split — WZML-X style: VIDEOS get ffmpeg-segmented into
-    playable parts (each with correct duration/metadata), everything else is
-    byte-split. Parts are uploaded and deleted one by one (low RAM/disk).
+                       video_meta=None, thumb_url=None, caption=None, progress_label=None,
+                       split_bytes=None):
+    """Uploads fpath natively over MTProto (Pyrogram). Files above the
+    effective split limit are split — WZML-X style: VIDEOS get
+    ffmpeg-segmented into playable parts (each with correct
+    duration/metadata), everything else is byte-split. Parts are uploaded
+    and deleted one by one (low RAM/disk).
+
+    split_bytes — explicit per-part limit (e.g. /zipmulti selector,
+    `-s 500m`); None resolves the chat's split-size preference
+    (state.get_split_size_mb, default 2000MB), always capped at
+    Telegram's hard TG_MAX_FILE_BYTES.
 
     caption — overrides the default "cleaned filename" caption (dispatcher
     uses it to tag IG files with their type). progress_label — str or
     zero-arg callable rendered on every progress edit (dispatcher passes a
     callable for the live 'sent X/N' header)."""
+    max_bytes = min(
+        split_bytes or (state.get_split_size_mb(chat_id) * 1024 * 1024),
+        config.TG_MAX_FILE_BYTES,
+    )
     size = os.path.getsize(fpath)
     if video_meta is None:
         # callers that don't know the media shape (dispatcher, zip, drive-send)
         # still get correct duration/dimensions + quality captions for free
         video_meta = probe_meta_if_media(fpath)
-    if size <= config.TG_MAX_FILE_BYTES:
+    if size <= max_bytes:
         return [_send_one(client, chat_id, fpath, msg_id, reply_to=reply_to, task_id=task_id,
                           video_meta=video_meta, thumb_url=thumb_url,
                           caption=caption, progress_label=progress_label)]
 
     ext = os.path.splitext(fpath)[1].lower()
     if ext in VIDEO_EXT and shutil.which("ffmpeg"):
-        return _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id)
+        return _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id,
+                                   max_bytes=max_bytes)
 
     logger.info(f"{fpath} is {fmtsz(size)}, splitting for upload")
     # Split-time integrity gate: a valid zip ALWAYS ends with its central-
@@ -369,14 +381,13 @@ def upload_to_telegram(client, chat_id, fpath, msg_id, reply_to=None, task_id=No
             "would only produce parts that can never reassemble into a working zip. "
             "Re-fetch the source (or repair it locally with `zip -FF`) and try again.")
     throttled_edit(client, chat_id, msg_id,
-                    f"✂️ File is {fmtsz(size)}, splitting into parts (Telegram's "
-                    f"~2GB per-file limit applies to every client, Pyrogram included)…",
+                    f"✂️ File is {fmtsz(size)}, splitting into {fmtsz(max_bytes)} parts…",
                     markup=cancel_kb(task_id) if task_id else None, force=True)
     # Parts are produced lazily — ONE on disk at a time, streamed off the
     # source in 8MB pieces — so neither RAM nor disk spikes with file size.
-    total = -(-size // config.TG_MAX_FILE_BYTES)
+    total = -(-size // max_bytes)
     results = []
-    for i, p in enumerate(iter_split_parts(fpath, config.TG_MAX_FILE_BYTES), 1):
+    for i, p in enumerate(iter_split_parts(fpath, max_bytes), 1):
         if task_id and state.is_cancelled(task_id):
             _cleanup(p)
             raise CancelledError("upload cancelled by user")
@@ -396,7 +407,9 @@ def upload_to_telegram(client, chat_id, fpath, msg_id, reply_to=None, task_id=No
     return results
 
 
-def _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id):
+def _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id,
+                        max_bytes=None):
+    max_bytes = max_bytes or config.TG_MAX_FILE_BYTES
     """WZML-X parity: split a >2GB VIDEO with ffmpeg stream-copy into
     equal-duration segments that remain playable files with real metadata
     (not raw byte slices). Each segment uploads then deletes immediately."""
@@ -407,9 +420,9 @@ def _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id):
         # can't determine duration — fall back to byte split (lazily, one
         # part on disk at a time — see iter_split_parts)
         size = os.path.getsize(fpath)
-        total = -(-size // config.TG_MAX_FILE_BYTES)
+        total = -(-size // max_bytes)
         out = []
-        for i, p in enumerate(iter_split_parts(fpath, config.TG_MAX_FILE_BYTES), 1):
+        for i, p in enumerate(iter_split_parts(fpath, max_bytes), 1):
             caption = f"{_clean_caption(fpath)}.part{i:03d}/{total:03d}"
             out.append(_send_one(client, chat_id, p, msg_id, caption=caption,
                                  reply_to=reply_to, task_id=task_id))

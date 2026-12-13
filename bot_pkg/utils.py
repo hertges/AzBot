@@ -51,6 +51,27 @@ def parse_payload(raw):
         links.append(u.rstrip(").,]>\"'"))
     return links, rename, folder
 
+SPLIT_SIZE_RE = re.compile(r"(?<![\w.\-])-s\s*(\d+(?:\.\d+)?)([mg])?(?![\w])", re.I)
+
+def split_size_arg(text):
+    """Extract an inline `-s <size>` flag (500m / 1g / 1900 / -s500m) from
+    command text. Returns (clean_text, split_bytes_or_None), clamped to
+    10MB–2000MB like the per-chat split-size preference."""
+    if not text:
+        return text, None
+    m = SPLIT_SIZE_RE.search(text)
+    if not m:
+        return text, None
+    try:
+        val = float(m.group(1))
+    except ValueError:
+        return text, None
+    unit = (m.group(2) or "m").lower()
+    mb = val * 1024 if unit == "g" else val
+    mb = max(10, min(2000, int(round(mb))))
+    clean = (text[:m.start()] + " " + text[m.end():]).strip()
+    return clean, mb * 1024 * 1024
+
 def cancel_kb(task_id):
     return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop", callback_data=f"cancel:{task_id}")]])
 
@@ -70,7 +91,12 @@ def share_btn(info, public=False):
 
 
 def done_kb(info, rows=(), public=False):
-    """Completion-card markup: the caller's action rows + the 🌐/🔒 toggle."""
+    """Completion-card markup: the caller's action rows + the 🌐/🔒 toggle.
+    When the caller doesn't pass public explicitly, an upload result's own
+    "public" flag (drive.upload_file_full) drives the toggle label — so
+    every completion card shows the correct state without per-site wiring."""
+    if not public and isinstance(info, dict):
+        public = bool(info.get("public", False))
     btn = share_btn(info, public)
     return InlineKeyboardMarkup([list(r) for r in rows] + ([btn] if btn else []))
 

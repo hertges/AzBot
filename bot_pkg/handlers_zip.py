@@ -1,4 +1,4 @@
-﻿"""Zip leech/mirror as standalone commands.
+"""Zip leech/mirror as standalone commands.
 
 /zipl  — reply to a file or a message with files, or pass links: everything
          is downloaded, zipped into ONE archive and leeched to this chat.
@@ -16,7 +16,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, state, log, uploader, drive
 from .state import CancelledError, set_unzip_multi, get_unzip_multi, \
-    add_unzip_multi_part, pop_unzip_multi
+    add_unzip_multi_part, add_unzip_multi_url, pop_unzip_multi
 from .state import set_zip_multi, get_zip_multi, add_zip_multi_item, pop_zip_multi
 from .core import app
 from .utils import (new_task_id, throttled_edit, fmtsz, guarded, esc,
@@ -375,35 +375,45 @@ def _extract(src, dest_dir):
 
 
 def handle_multi_collect(client, message, _target=None):
-    """Collects one part file for the /unzipmulti session. Wired from BOTH
-    auto_leech (text messages — ignores these silently) and a dedicated
-    filters.document handler below (file messages never reach auto_leech,
-    since its filter is text-only — that was the "doesn't detect anything"
-    bug)."""
-    if not (message.document or message.photo or message.video):
-        return
+    """Collects one part for the /unzipmulti session: a media message
+    (document/photo/video/audio) OR link(s) in a text message. Wired from
+    BOTH auto_leech (text) and the dedicated media handler (file messages
+    never reach auto_leech, since its filter is text-only — that was the
+    "doesn't detect anything" bug). Returns True when collected."""
     chat_id = message.chat.id
     sess = get_unzip_multi(chat_id)
     if not sess:
-        return
-    n = add_unzip_multi_part(chat_id, message)
-    total_bytes = 0
-    for m in sess["msgs"]:
-        d = getattr(m, "document", None)
-        if d:
-            total_bytes += int(d.file_size or 0)
+        return False
+    added = False
+    last_label = ""
+    n = len(sess["sources"])
+    if getattr(message, "media", None) or getattr(message, "document", None) or getattr(message, "photo", None) or getattr(message, "video", None):
+        doc = getattr(message, "document", None)
+        last_label = (getattr(doc, "file_name", None) or "part") if doc else "part"
+        n = add_unzip_multi_part(chat_id, message)
+        added = True
+    else:
+        for u in config.URL_RE.findall(message.text or ""):
+            u = u.rstrip(").,]>\"'")
+            n = add_unzip_multi_url(chat_id, u)
+            last_label = u[:60]
+            added = True
+    if not added:
+        return False
+    total_bytes = sess.get("bytes", 0)
     try:
         app.edit_message_text(
             chat_id, sess["status_id"],
             f"📦 <b>Unzip-multi</b> — collecting…\n\n"
             f"📥 <b>{n}</b> part(s) collected • {fmtsz(total_bytes)}\n\n"
-            f"<code>{esc(message.document.file_name or 'part')}</code>",
+            f"<code>{esc(last_label)}</code>",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("✅ Done — extract", callback_data="uzmdone"),
                 InlineKeyboardButton("✖ Cancel", callback_data="uzmcancel"),
             ]]))
     except Exception:
         pass  # count is still tracked even if the edit is throttled
+    return True
 
 
 @app.on_message((filters.document | filters.video | filters.photo | filters.audio) & Authorized)
@@ -422,7 +432,7 @@ def doc_multi_collect(client, message):
 def cb_unzip_multi_cancel(client, cq):
     chat_id = cq.message.chat.id
     sess = pop_unzip_multi(chat_id)
-    state.set_awaiting_input(chat_id, "unzipmulti_collect", None)  # clear
+    state.pop_awaiting_input(chat_id)  # clear (set_... would SET it)
     if not sess:
         return cq.answer("No active session.", show_alert=True)
     cq.answer("Cancelled")
@@ -437,29 +447,36 @@ def cb_unzip_multi_cancel(client, cq):
 def cb_unzip_multi_done(client, cq):
     chat_id = cq.message.chat.id
     sess = pop_unzip_multi(chat_id)
-    state.set_awaiting_input(chat_id, "unzipmulti_collect", None)  # clear
+    state.pop_awaiting_input(chat_id)  # clear (set_... would SET it)
     if not sess:
         return cq.answer("No active session.", show_alert=True)
-    msgs = sess.get("msgs") or []
-    if not msgs:
+    sources = sess.get("sources") or []
+    if not sources:
         return cq.answer("No parts were sent.", show_alert=True)
     cq.answer("Starting extraction…")
     task_id = new_task_id()
     dest = sess["dest"]
     status = cq.message.reply_text(
-        f"📦 Extracting {len(msgs)} part(s) → {config.DEST_LABEL[dest]}",
+        f"📦 Extracting {len(sources)} part(s) → {config.DEST_LABEL[dest]}",
         reply_markup=cancel_kb(task_id))
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     state.register_job(task_id, chat_id, status.id, "unzip", task_dir)
     state.task_queue.put((run_unzip_local_job,
-                           (client, chat_id, status.id, msgs, task_id, cq.message.id,
+                           (client, chat_id, status.id, sources, task_id, cq.message.id,
                             dest, sess.get("folder"), file_anchor(cq.message))))
 
 
-def _zm_kb():
+def _zm_kb(split_bytes=None):
+    _sb_note = f"✂️ Split: {split_bytes // (1024 * 1024)}MB" if split_bytes else "✂️ Split parts:"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🗜 Zip → Telegram", callback_data="zmdone:telegram"),
          InlineKeyboardButton("☁️ Zip → Drive", callback_data="zmdone:drive")],
+        [InlineKeyboardButton(_sb_note, callback_data="zmnoop")],
+        [InlineKeyboardButton("✂️ 50M", callback_data="zmsplit:50"),
+         InlineKeyboardButton("✂️ 250M", callback_data="zmsplit:250"),
+         InlineKeyboardButton("✂️ 500M", callback_data="zmsplit:500"),
+         InlineKeyboardButton("✂️ 1000M", callback_data="zmsplit:1000"),
+         InlineKeyboardButton("✂️ 1900M", callback_data="zmsplit:1900")],
         [InlineKeyboardButton("✖ Cancel", callback_data="zmcancel")],
     ])
 
@@ -496,7 +513,7 @@ def handle_zip_multi_collect(client, message):
         f"🗜 <b>Zip-multi</b> — collecting…\n\n"
         f"📥 <b>{n}</b> item(s) collected • {fmtsz(total_b)}\n"
         f"<code>{esc(last_label)}</code>",
-        markup=_zm_kb(),
+        markup=_zm_kb(sess.get("split_bytes")),
     )
     return True
 
@@ -513,6 +530,36 @@ def cb_zip_multi_cancel(client, cq):
                               "🛑 Zip-multi session cancelled.")
     except Exception:
         pass
+
+
+@app.on_callback_query(filters.regex(r"^zmnoop$"))
+@guarded
+def cb_zip_multi_noop(client, cq):
+    cq.answer("Pick a split size below (or leave default).")
+
+
+@app.on_callback_query(filters.regex(r"^zmsplit:"))
+@guarded
+def cb_zip_multi_split(client, cq):
+    """Set THIS session's Telegram part size (applies only when the zip
+    is sent to Telegram; Drive uploads are never split)."""
+    chat_id = cq.message.chat.id
+    sess = get_zip_multi(chat_id)
+    if not sess:
+        return cq.answer("No active session.", show_alert=True)
+    try:
+        mb = int(cq.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return cq.answer("Bad size.", show_alert=True)
+    sess["split_bytes"] = max(10, min(2000, mb)) * 1024 * 1024
+    cq.answer(f"✂️ Split parts at {mb} MB")
+    throttled_edit(
+        client, chat_id, sess["status_id"],
+        f"🗜 <b>Zip-multi</b> — collecting…\n\n"
+        f"📥 <b>{len(sess['sources'])}</b> item(s) collected • {fmtsz(sess['bytes'])}\n"
+        f"✂️ Telegram parts will be <code>{mb} MB</code>",
+        markup=_zm_kb(sess["split_bytes"]), force=True,
+    )
 
 
 @app.on_callback_query(filters.regex(r"^zmdone:(telegram|drive)$"))
@@ -536,7 +583,8 @@ def cb_zip_multi_done(client, cq):
     state.task_queue.put((
         run_zip_job,
         (client, chat_id, status.id, sess["sources"], task_id, cq.message.id,
-         dest, sess.get("rename"), sess.get("folder"), file_anchor(cq.message)),
+         dest, sess.get("rename"), sess.get("folder"), file_anchor(cq.message),
+         sess.get("split_bytes")),
     ))
 
 
@@ -599,7 +647,7 @@ def cmd_unzip(client, message):
         docs = [reply]
         try:
             if reply.media_group_id:
-                grp = client.get_media_group(message.chat.id, reply.media_group_id)
+                grp = client.get_media_group(message.chat.id, reply.id)
                 docs = [m for m in grp if m.document]
         except Exception:
             pass
@@ -839,10 +887,20 @@ def run_unzip_local_job(client, chat_id, msg_id, part_msgs, task_id, reply_to,
     the unpack-from-reply path passed a bare Message and crashed with
     "'Message' object is not iterable"."""
     from pyrogram.types import Message as _PyroMsg
+    # Mixed sources: bare Messages (legacy callers) and ("msg", m) /
+    # ("url", u) tuples (the /unzipmulti collector session).
+    items = []
     if isinstance(part_msgs, _PyroMsg):
-        part_msgs = [part_msgs]
-    part_msgs = [m for m in part_msgs if getattr(m, "document", None)]
-    if not part_msgs:
+        items = [("msg", part_msgs)]
+    else:
+        for _it in (part_msgs or []):
+            if isinstance(_it, tuple) and len(_it) == 2 and _it[0] in ("msg", "url"):
+                items.append(_it)
+            elif getattr(_it, "document", None):
+                items.append(("msg", _it))
+    url_items = [u for k, u in items if k == "url"]
+    part_msgs = [m for k, m in items if k == "msg" and getattr(m, "document", None)]
+    if not part_msgs and not url_items:
         return throttled_edit(client, chat_id, msg_id,
                               "❌ Couldn't fetch the archive from that reply.", force=True)
     # Split-set filter: if ANY file looks like a split part (name.partN),
@@ -869,7 +927,33 @@ def run_unzip_local_job(client, chat_id, msg_id, part_msgs, task_id, reply_to,
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     try:
-        names = [(m.document.file_name or f"part{i:03d}") for i, m in enumerate(part_msgs, 1)]
+        # URL parts first: they land in task_dir under their real names and
+        # join the anchor set below like Telegram parts do.
+        url_names = []
+        if url_items:
+            from . import engine as _eng
+            for _ui, _u in enumerate(url_items, 1):
+                if state.is_cancelled(task_id):
+                    return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+                throttled_edit(client, chat_id, msg_id,
+                               f"⬇️ Downloading part link {_ui}/{len(url_items)}…",
+                               markup=cancel_kb(task_id), force=True)
+                try:
+                    if _eng.is_direct_file_link(_u) or _eng.probe_direct(_u)[1]:
+                        _fp = _eng.download_direct(_u, chat_id, msg_id, task_id, client, task_dir)
+                    else:
+                        _fp, _info = _eng.download(_u, chat_id, msg_id, task_id, client, task_dir)
+                except Exception as e:
+                    return throttled_edit(client, chat_id, msg_id,
+                                          f"❌ Couldn't download part link <code>{esc(_u[:80])}</code>: {esc(str(e)[:160])}",
+                                          force=True)
+                if _fp and os.path.exists(_fp):
+                    url_names.append(os.path.basename(_fp))
+            if not url_names and not part_msgs:
+                return throttled_edit(client, chat_id, msg_id,
+                                      "❌ None of the part links downloaded.", force=True)
+        msg_names = [(m.document.file_name or f"part{i:03d}") for i, m in enumerate(part_msgs, 1)]
+        names = msg_names + url_names
         try:
             anchor_name, ordered = _pick_anchor(names)
         except ValueError as e:
@@ -912,13 +996,13 @@ def run_unzip_local_job(client, chat_id, msg_id, part_msgs, task_id, reply_to,
                                       f"but only {len(ordered)} are here. Missing: {missing}. "
                                       f"Add them and retry.", force=True)
         name_to_msg = {}
-        for nm, m in zip(names, part_msgs):
+        for nm, m in zip(msg_names, part_msgs):
             name_to_msg[nm.lower()] = m
 
         total = len(ordered)
         sizes = {}
         md5s = {}
-        for nm, m in zip(names, part_msgs):
+        for nm, m in zip(msg_names, part_msgs):
             doc = getattr(m, "document", None)
             if doc:
                 sizes[nm.lower()] = int(doc.file_size or 0)
@@ -973,6 +1057,14 @@ def run_unzip_local_job(client, chat_id, msg_id, part_msgs, task_id, reply_to,
                            f"⬇️ Part {i}/{total}\n{progress_line('📥', done_bytes, plan_bytes)}\n"
                            f"<code>{esc(nm)}</code>",
                            markup=cancel_kb(task_id), force=True)
+            if m is None:
+                # URL part: already downloaded into task_dir above.
+                _fp0 = os.path.join(task_dir, nm)
+                if os.path.exists(_fp0):
+                    done_bytes += os.path.getsize(_fp0)
+                    continue
+                return throttled_edit(client, chat_id, msg_id,
+                                      f"❌ Part <code>{esc(nm)}</code> is missing on disk.", force=True)
             # Verify the part actually arrived whole (size + MD5 when the
             # caption carries the split-time fingerprint), RETRY once on
             # mismatch. A truncated or altered part poisons the reassembly —
@@ -1206,14 +1298,20 @@ def cmd_zipmulti(client, message):
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured — use <code>/zipmulti</code> instead.")
     raw = message.text.split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    from .utils import split_size_arg
+    raw, _sb = split_size_arg(raw)
     links, rename, folder = parse_payload(raw)
     status = message.reply_text(
         "🗜 <b>Zip-multi session started</b>\n\n"
         "Send or forward files, photos, videos, or links one by one. "
         "When everything is in, tap a destination button below to zip & upload.",
-        reply_markup=_zm_kb(),
+        reply_markup=_zm_kb(_sb),
     )
     set_zip_multi(message.chat.id, dest, rename, folder, status.id)
+    if _sb:
+        _s = get_zip_multi(message.chat.id)
+        if _s:
+            _s["split_bytes"] = _sb
     for u in links:
         add_zip_multi_item(message.chat.id, "url", u, 0)
 
@@ -1229,6 +1327,10 @@ def cmd_zip(client, message):
         return message.reply_text("☁️ Drive isn't configured — use <code>/zipl</code> to get the archive here.")
 
     raw = message.text.split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    from .utils import split_size_arg
+    raw, _sb = split_size_arg(raw)
+    if _sb:
+        state.set_split_size_mb(message.chat.id, _sb // (1024 * 1024))
     links, rename, folder = parse_payload(raw)
 
     sources = []          # either ("msg", Message) or ("url", str)
@@ -1271,7 +1373,7 @@ def cmd_zip(client, message):
 
 
 def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, rename, folder,
-                file_anchor=None):
+                file_anchor=None, split_bytes=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     work = os.path.join(task_dir, "files")
     os.makedirs(work, exist_ok=True)
@@ -1358,7 +1460,7 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
         else:
             uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
                                         reply_to=file_anchor,
-                                        task_id=task_id)
+                                        task_id=task_id, split_bytes=split_bytes)
             summary = (f"✅ Zipped <code>{len(got)}</code> file(s) — <code>{fmtsz(size)}</code>")
             if failed:
                 summary += (f"\n⚠️ {len(failed)} source(s) failed:"

@@ -1,4 +1,4 @@
-import io, os, time, re, subprocess, shutil, requests, mimetypes
+import contextlib, os, time, re, subprocess, shutil, requests, mimetypes
 
 from yt_dlp import YoutubeDL
 
@@ -71,7 +71,7 @@ class _YdlLogger:
         logger.error(f"yt-dlp: {msg}")
 
 
-def _ydl_base_opts(chat_id, outtmpl, impersonate=None):
+def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None):
     opts = {
         "quiet": True, "no_warnings": False, "noprogress": True,
         "logger": _YdlLogger(),
@@ -119,16 +119,13 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None):
         # thumbs. Prefer an embedded thumbnail when converting.
         "postprocessors": [{"key": "FFmpegMetadata", "add_metadata": True}],
     }
-    # In-memory MERGED jar (all profiles, active wins) as a text stream:
-    # yt-dlp dumps its possibly-stripped jar back to `cookiefile` on close,
-    # so a real path let every probe/download corrupt the master profile
-    # (and concurrent jobs truncated each other's file). A StringIO absorbs
-    # the write-back and is discarded. NOTE: a stream is consumed by the
-    # first YoutubeDL that loads it — callers reusing one opts dict for a
-    # second YoutubeDL must seek(0) first (see download()'s flat pre-check).
-    _merged = state.merged_cookie_text(chat_id)
-    if _merged:
-        opts["cookiefile"] = io.StringIO(_merged)
+    # Cookies: a per-job TEMP FILE (state.temp_cookie_file), never the
+    # master data/cookies/*.txt (yt-dlp writes its jar back on close and
+    # would corrupt it) and never a StringIO (same write-back leaves the
+    # stream mangled for a second YoutubeDL). Callers own the file's
+    # lifetime via the context manager.
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
     if config.YT_DLP_OPTIONS:
         opts.update(config.YT_DLP_OPTIONS)
     # Browser impersonation — OPT-IN per caller, never global: yt-dlp warns
@@ -165,14 +162,13 @@ def probe(url, chat_id, use_cookies=True):
     checks) makes yt-dlp raise "Requested format is not available" before
     the caller can inspect/retry the table. Dropping the selector (and
     tolerating an empty table) lets probe_qualities decide what to do."""
-    opts = _ydl_base_opts(chat_id, "%(id)s.%(ext)s")
-    opts.pop("format", None)
-    if not use_cookies:
-        opts.pop("cookiefile", None)
-    opts["skip_download"] = True
-    opts["ignore_no_formats_error"] = True
-    with YoutubeDL(opts) as ydl:
-        return ydl.extract_info(url, download=False)
+    with state.temp_cookie_file(chat_id, use_cookies=use_cookies) as ck_path:
+        opts = _ydl_base_opts(chat_id, "%(id)s.%(ext)s", cookie_path=ck_path)
+        opts.pop("format", None)
+        opts["skip_download"] = True
+        opts["ignore_no_formats_error"] = True
+        with YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
 
 # ── WZML-X-style format listing ──────────────────────────────────────────
 # WZML-X never guesses resolution buckets: it extracts the REAL format table
@@ -234,7 +230,7 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
         # before giving up — the same rescue the thin-table path below
         # applies, just earlier.
         if not (allow_retry_without_cookies
-                and state.active_cookie_file(chat_id)):
+                and state.has_cookies(chat_id)):
             raise
         logger.info("probe failed with active cookie — re-probing without cookies")
         info, is_playlist = _extract(use_cookies=False)
@@ -304,7 +300,7 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
     has_video_fmt = any(f.get("vcodec") not in (None, "none")
                         for f in (info.get("formats") or []))
     if (allow_retry_without_cookies
-            and state.active_cookie_file(chat_id)
+            and state.has_cookies(chat_id)
             and (not has_video_fmt or (heights and max(heights) <= 480))):
         logger.info(f"thin format table ({sorted(heights)}) with active cookie — re-probing without cookies")
         try:
@@ -345,7 +341,12 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
     outtmpl = os.path.join(
         dest_dir,
         "%(playlist_index|)s%(playlist_index& - |)s%(title).150B.%(ext)s")
-    opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate)
+    # ONE per-job temp cookie file for BOTH the flat pre-check and the main
+    # extraction (both re-read it from byte 0 — a real file, never a
+    # StringIO that yt-dlp's write-back would mangle for the second run).
+    _ck_stack = contextlib.ExitStack()
+    _ck = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
+    opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate, cookie_path=_ck)
 
     if format_selector == "audio":
         opts["format"] = "ba/b"
@@ -459,15 +460,8 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
             if is_playlist:
                 opts["postprocessor_hooks"] = [_on_pp]
                 logger.info(f"[{task_id}] playlist detected — streaming entries as they finish")
-        # The flat pre-check consumed the cookie StringIO (stream load
-        # leaves it at EOF — and its close may have written back into it);
-        # rewind so the main extraction actually sends cookies.
-        _cf = opts.get("cookiefile")
-        if _cf is not None and hasattr(_cf, "seek"):
-            try:
-                _cf.seek(0)
-            except Exception:
-                pass
+        # (No stream rewind needed: cookiefile is a real per-job temp
+        # file; the main extraction re-reads it from byte 0.)
         opts["progress_hooks"] = [hook]
         try:
             with YoutubeDL(opts) as ydl:
@@ -495,6 +489,8 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
     except Exception as e:
         logger.warning(f"[{task_id}] yt-dlp download failed — {e}")
         raise DownloadError(str(e))
+    finally:
+        _ck_stack.close()
 
     # PLAYLIST result handling — TWO modes:
     #   streaming (on_entry_done set): entries were already handed off by
@@ -647,41 +643,18 @@ def _server_name_via_get(url):
     return None
 
 
-def _merged_cookie_path(chat_id, task_id, dest_dir):
-    """Temp merged-cookie file for aria2c (--load-cookies needs a path).
-    Lives NEXT TO dest_dir (never inside it — download_direct collects
-    files from dest_dir and a cookie file there would be mistaken for
-    the download). Caller deletes it."""
-    text = state.merged_cookie_text(chat_id)
-    if not text:
-        return None
-    parent = os.path.dirname(os.path.abspath(dest_dir))
-    p = os.path.join(parent, f".cookies-{task_id}.txt")
-    try:
-        with open(p, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        return p
-    except OSError:
-        return None
-
-
 def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
                     progress_prefix_fn=None):
     """Direct file link — downloaded via aria2c (16 connections) when available,
     with an automatic pure-Python requests streaming fallback when aria2c is
     not installed on the server. Authenticated links get the merged cookie
-    jar on BOTH paths (requests CookieJar / aria2c --load-cookies)."""
-    cookie_path = _merged_cookie_path(chat_id, task_id, dest_dir)
-    try:
+    jar on BOTH paths (requests CookieJar / aria2c --load-cookies), from ONE
+    per-job temp file (system temp dir, never inside dest_dir where the
+    file listing would mistake it for the download)."""
+    with state.temp_cookie_file(chat_id) as cookie_path:
         return _download_direct_inner(url, chat_id, msg_id, task_id, client,
                                       dest_dir, label, progress_prefix_fn,
                                       cookie_path)
-    finally:
-        if cookie_path:
-            try:
-                os.remove(cookie_path)
-            except OSError:
-                pass
 
 
 def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, label=None,

@@ -514,8 +514,11 @@ def cb_quick_public(client, cq):
         rows = [r for r in rows
                 if not (r and str(getattr(r[0], "callback_data", "")).startswith("qpub:"))]
         rows.append(share_btn({"id": file_id}, public=res))
-        app.edit_message_reply_markup(cq.message.chat.id, cq.message.id,
-                                      reply_markup=InlineKeyboardMarkup(rows))
+        try:
+            cq.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+        except Exception:
+            app.edit_message_reply_markup(cq.message.chat.id, cq.message.id,
+                                          reply_markup=InlineKeyboardMarkup(rows))
     except Exception as e:   # cosmetic only — the state change already landed
         logger.warning(f"qpub markup refresh failed: {e}")
     cq.answer(f"🌐 Public — anyone with the link" if res else "🔒 Private — link-only access revoked")

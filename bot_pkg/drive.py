@@ -310,9 +310,15 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
             meta["parents"] = [pid]
     elif config.DRIVE_FOLDER_ID:
         meta["parents"] = [config.DRIVE_FOLDER_ID]
+    if not make_public:
+        # Uploads land PRIVATE even inside a shared folder: without this,
+        # a file dropped into a shared DRIVE_FOLDER_ID/subfolder inherits
+        # the parent's "anyone" permission and is world-readable.
+        meta["inheritedPermissionsDisabled"] = True
 
     media = MediaFileUpload(fpath, chunksize=4 * 1024 * 1024, resumable=True)
-    req = srv.files().create(body=meta, media_body=media, fields="id, webViewLink")
+    req = srv.files().create(body=meta, media_body=media,
+                             fields="id, webViewLink, permissions(id,type)")
     response = None
     import time as _t
     import httplib2 as _h2
@@ -343,15 +349,18 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
                 continue
         if status and progress_cb:
             progress_cb(int(status.resumable_progress), int(status.total_size or 0))
+    _pub_ok = False
     if make_public:
         try:
             srv.permissions().create(fileId=response["id"],
                                      body={"role": "reader", "type": "anyone"}).execute()
+            _pub_ok = True
         except Exception as e:
             logger.warning(f"Drive permission set failed for {response.get('id')}: {e}")
     link = response.get("webViewLink") or f"https://drive.google.com/file/d/{response['id']}/view"
     logger.info(f"Drive[{acct}] upload done — {fpath} -> {link}")
-    return {"id": response["id"], "link": link}
+    return {"id": response["id"], "link": link,
+            "public": _pub_ok or is_public(response)}
 
 def delete_file(file_id, account=None):
     with _api_lock:
@@ -395,11 +404,27 @@ def make_public_file(file_id, public=True, account=None):
                                          body={"role": "reader", "type": "anyone"}).execute()
                 logger.info(f"Drive file {file_id} is now public")
                 return True
+            # Stop FUTURE inheritance first, then drop direct anyone/domain
+            # grants. A permission whose details are ALL inherited=True
+            # comes from the parent — deleting it directly isn't possible
+            # (and now inheritance is disabled, it no longer applies).
+            try:
+                srv.files().update(
+                    fileId=file_id,
+                    body={"inheritedPermissionsDisabled": True},
+                    supportsAllDrives=True,
+                ).execute()
+            except Exception:
+                pass
             perms = srv.permissions().list(
-                fileId=file_id, fields="permissions(id,type)").execute().get("permissions", [])
+                fileId=file_id, fields="permissions(id,type,permissionDetails)").execute().get("permissions", [])
             for p in perms:
-                if p.get("type") in ("anyone", "domain"):
-                    srv.permissions().delete(fileId=file_id, permissionId=p["id"]).execute()
+                if p.get("type") not in ("anyone", "domain"):
+                    continue
+                _details = p.get("permissionDetails") or []
+                if _details and all(d.get("inherited") for d in _details):
+                    continue
+                srv.permissions().delete(fileId=file_id, permissionId=p["id"]).execute()
             logger.info(f"Drive file {file_id} is now private")
             return False
         except Exception as e:

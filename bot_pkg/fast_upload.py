@@ -21,6 +21,7 @@ Safety rails:
 import asyncio
 import math
 import os
+import time
 
 from pyrogram import raw
 from pyrogram.session import Session
@@ -67,21 +68,32 @@ def _env_int(name, default):
 
 
 async def _invoke_part(session, file_id, part_index, total_parts, chunk, sem,
-                       on_progress):
+                       on_progress, flood_state=None):
     """Fires one SaveBigFilePart with per-part retry & FloodWait handling
-    so a single transient hiccup never aborts a multi-GB striped upload."""
+    so a single transient hiccup never aborts a multi-GB striped upload.
+    flood_state (shared across all sessions) pauses EVERY in-flight part
+    until a FloodWait expires — hammering through it only re-floods.
+    sleep_threshold=0 stops pyrogram's internal 10s sleep + warning spam
+    (we handle the wait ourselves, once, globally)."""
     from pyrogram.errors import FloodWait
     try:
         for attempt in range(4):
+            if flood_state:
+                _wait = flood_state["until"] - time.monotonic()
+                if _wait > 0:
+                    await asyncio.sleep(_wait)
             try:
                 await session.invoke(raw.functions.upload.SaveBigFilePart(
                     file_id=file_id,
                     file_part=part_index,
                     file_total_parts=total_parts,
                     bytes=chunk,
-                ))
+                ), sleep_threshold=0)
                 break
             except FloodWait as fw:
+                if flood_state is not None:
+                    flood_state["until"] = max(
+                        flood_state["until"], time.monotonic() + fw.value + 1)
                 await asyncio.sleep(fw.value + 1)
             except Exception:
                 if attempt == 3:
@@ -94,7 +106,7 @@ async def _invoke_part(session, file_id, part_index, total_parts, chunk, sem,
 
 
 async def _pump_range(path, first_part, part_count, file_id, total_parts,
-                      session, pending, sem, on_progress, cancel_check):
+                      session, pending, sem, on_progress, cancel_check, flood_state=None):
     """Reads one contiguous range and keeps up to `sem` parts in flight
     WITHOUT waiting for each ACK (deep pipelining — the WZML-X trick).
 
@@ -125,7 +137,7 @@ async def _pump_range(path, first_part, part_count, file_id, total_parts,
                 chunk += more
             task = asyncio.ensure_future(_invoke_part(
                 session, file_id, first_part + i, total_parts,
-                chunk, sem, on_progress))
+                chunk, sem, on_progress, flood_state))
             pending.add(task)
             task.add_done_callback(pending.discard)
 
@@ -146,7 +158,7 @@ async def upload_and_send(client, chat_id, path, *, kind="document",
     # peak RAM. (The OOM restarts came from Drive chunk buffers and
     # ungated ffmpeg — both gated now — not from these buffers.)
     n_sessions = n_sessions or _env_int("UPLOAD_SESSIONS", 2)
-    window = window or _env_int("UPLOAD_WINDOW", 8)
+    window = window or _env_int("UPLOAD_WINDOW", 4)
 
     file_id = client.rnd_id()
     total_parts = math.ceil(size / PART_SIZE)
@@ -156,6 +168,7 @@ async def upload_and_send(client, chat_id, path, *, kind="document",
     ranges = partition_ranges(total_parts, effective)
 
     sem = asyncio.Semaphore(max(1, window))
+    flood_state = {"until": 0.0}  # shared: one FloodWait pauses ALL sessions
     pending = set()
     pumps = set()
     sent_bytes = {"n": 0}
@@ -188,7 +201,7 @@ async def upload_and_send(client, chat_id, path, *, kind="document",
         for session, (start, count) in zip(sessions, ranges):
             pump = asyncio.ensure_future(_pump_range(
                 path, start, count, file_id, total_parts,
-                session, pending, sem, on_progress, cancel))
+                session, pending, sem, on_progress, cancel, flood_state))
             pumps.add(pump)
             pump.add_done_callback(pumps.discard)
 

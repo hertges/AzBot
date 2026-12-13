@@ -1,4 +1,4 @@
-﻿import os, re, shutil, time
+import os, re, shutil, time
 from urllib.parse import urlparse
 
 from pyrogram import filters, enums
@@ -127,7 +127,8 @@ HELP = {
            "<code>/zm</code> / <code>/zl</code> — same, zipped into one file first\n"
            "<code>/yt &lt;link&gt;</code>, <code>/y</code>/<code>/ytdl</code>, "
            "<code>/yl</code>/<code>/ytdlleech</code> — WZML-X-style aliases (quality picker)\n\n"
-           "<code>/torrent &lt;magnet or .torrent url&gt;</code> — force aria2c\n"
+           "<code>/torrent &lt;magnet or .torrent url&gt;</code> — force aria2c (or Seedr cloud per /settings mode)\n"
+           "<code>/seedr</code> — browse &amp; manage Seedr cloud files (leech, mirror, direct link, delete)\n"
            "<code>/gallery &lt;url&gt;</code> / <code>/g</code> — gallery-dl (files to chat)\n"
            "<code>/gm</code> / <code>/gallerym</code> — gallery-dl, files to Drive (<code>#folder</code> works)\n"
            "<code>/galleryz</code> — one zip of everything → chat\n"
@@ -235,7 +236,8 @@ HELP = {
               "<code>/sh</code> — live persistent shell terminal (arrow keys, history, Ctrl+C button; <code>/shexit</code> quits)\n"
               "<code>/allow &lt;id&gt;</code> / <code>/ban &lt;id&gt;</code> — access control\n"
               "<code>/igtoken &lt;token&gt;</code> — replace the Instagram token (validated, "
-              "message deleted) · <code>/igtoken refresh</code> · <code>/igtoken status</code>"),
+              "message deleted) · <code>/igtoken refresh</code> · <code>/igtoken status</code>\n"
+              "<code>/seedrlogin [name]</code> — link a Seedr account via device code (saved to Drive)"),
 }
 
 
@@ -250,108 +252,6 @@ def cb_help(client, cq):
     safe_edit(app, cq.message.chat.id, cq.message.id, HELP.get(section, "?"), reply_markup=kb)
 
 
-def _normalize_cookie_file(path):
-    """Normalize a freshly uploaded cookie file IN PLACE and report stats.
-
-    Handles what browsers/extensions actually produce: UTF-8 BOM, CRLF,
-    Cookie-Editor JSON dumps (converted to Netscape), a missing
-    `# Netscape HTTP Cookie File` header, malformed rows, and expired
-    cookies (dropped). Returns (stats, warnings) where stats has
-    valid/expired counts, per-domain valid counts, and whether a JSON
-    conversion happened. Never raises."""
-    import json as _json
-    stats = {"valid": 0, "expired": 0, "domains": {}, "converted": False}
-    warnings = []
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read()
-    except OSError as e:
-        return stats, [f"couldn't read the file back ({e})"]
-    text = raw.decode("utf-8-sig", errors="replace")  # utf-8-sig strips a BOM
-    now = time.time()
-    seen = {}          # (domain, name) -> line, last wins
-    _ig = {"session": None, "expired": False}  # instagram sessionid state
-
-    def _keep(line):
-        body = line[len("#HttpOnly_"):] if line.startswith("#HttpOnly_") else line
-        parts = body.split("\t")
-        if len(parts) < 7:
-            return
-        domain, name = parts[0], parts[5]
-        try:
-            exp = int(parts[4] or 0)
-        except ValueError:
-            exp = 0
-        if name == "sessionid" and "instagram.com" in domain:
-            if exp and exp <= now:
-                _ig["expired"] = True
-            else:
-                _ig["session"] = exp
-        if exp and exp <= now:
-            stats["expired"] += 1
-            return
-        seen[(domain, name)] = line
-
-    stripped = text.strip()
-    if stripped.startswith("[") or stripped.startswith("{"):
-        try:
-            data = _json.loads(stripped)
-            items = data if isinstance(data, list) else data.get("cookies") or data.get("data") or []
-            if not isinstance(items, list):
-                raise ValueError("not a cookie array")
-        except Exception:
-            warnings.append("⚠️ This looks like JSON but couldn't be parsed as a cookie dump — export Netscape cookies.txt from the browser instead.")
-            items = None
-        if items is not None:
-            stats["converted"] = True
-            for c in items:
-                if not isinstance(c, dict):
-                    continue
-                domain = str(c.get("domain") or "")
-                name = str(c.get("name") or "")
-                if not domain or not name:
-                    continue
-                include_sub = domain.startswith(".") or bool(c.get("includeSubdomains") or c.get("hostOnly") is False)
-                path_v = str(c.get("path") or "/")
-                secure = c.get("secure") in (True, "TRUE", "true")
-                exp = c.get("expirationDate") or c.get("expires") or c.get("expiry") or 0
-                try:
-                    exp = int(exp)
-                except (TypeError, ValueError):
-                    exp = 0
-                httponly = bool(c.get("httpOnly"))
-                line = "\t".join([domain, "TRUE" if include_sub else "FALSE", path_v,
-                                  "TRUE" if secure else "FALSE", str(exp), name,
-                                  str(c.get("value") or "")])
-                _keep(("#HttpOnly_" if httponly else "") + line)
-    else:
-        for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("#") and not line.startswith("#HttpOnly_"):
-                continue
-            _keep(line)
-
-    for (domain, _name) in seen:
-        stats["domains"][domain] = stats["domains"].get(domain, 0) + 1
-    stats["valid"] = len(seen)
-    # Header is ALWAYS line 1 now; expired/malformed rows are gone.
-    out = "# Netscape HTTP Cookie File\n" + "".join(l + "\n" for l in seen.values())
-    try:
-        with open(path, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(out)
-    except OSError:
-        pass
-    if stats["valid"] == 0:
-        warnings.append("⚠️ This doesn't look like a cookie file (no valid cookie rows) — yt-dlp/gallery-dl will reject it. Export a Netscape cookies.txt from the browser again.")
-    elif _ig["expired"]:
-        warnings.append("⚠️ The Instagram <code>sessionid</code> in this file is EXPIRED (dropped) — log in again in the browser and re-export.")
-    elif _ig["session"] is None and any("instagram.com" in d for d in stats["domains"]):
-        warnings.append("⚠️ No Instagram <code>sessionid</code> cookie found — private IG/stories will fail until you export a logged-in instagram.com cookie.")
-    return stats, warnings
-
-
 @app.on_message(filters.command("cookie") & Authorized)
 @guarded
 def cmd_cookie(client, message):
@@ -361,29 +261,25 @@ def cmd_cookie(client, message):
         name = parts[1].strip() if len(parts) > 1 else "global"
         path = state.cookie_path(name)
         client.download_media(doc_msg, file_name=path)
-        _stats, _warns = _normalize_cookie_file(path)
-        warn_txt = ("\n" + "\n".join(_warns)) if _warns else ""
-        if not _stats["valid"]:
-            # Don't activate (or keep) a profile tools will parse as zero
+        ok, st = state.normalize_cookie_file(path)
+        if not ok:
+            # Don't activate (or keep) a profile tools parse as zero
             # cookies — that was the silent "cookies not sent" failure.
             try:
                 os.remove(path)
             except OSError:
                 pass
             return message.reply_text(
-                f"❌ That file has no usable cookies, so nothing was saved.{warn_txt}")
+                "❌ Couldn't parse any valid cookies from that file.\n"
+                "Export a Netscape <code>cookies.txt</code> (or JSON array from Cookie-Editor) and retry.")
         state.set_pref(message.chat.id, "active_cookie", name)
         state.mirror_cookie(name)   # persist to Drive datastore
-        logger.info(f"chat {message.chat.id} saved cookie profile '{name}' "
-                    f"({_stats['valid']} valid, {_stats['expired']} expired dropped)")
-        _doms = ", ".join(f"{d}:{n}" for d, n in
-                          sorted(_stats["domains"].items(), key=lambda kv: -kv[1])[:6])
-        _extra = (f" ({_stats['expired']} expired dropped)" if _stats["expired"] else "")
-        _extra += " (converted from JSON)" if _stats["converted"] else ""
+        logger.info(f"chat {message.chat.id} saved cookie profile '{name}' ({st['count']} cookies)")
+        exp_note = (f"\n⚠️ <code>{st['expired']}</code> expired cookie(s) detected."
+                    if st["expired"] else "")
+        dom_sample = ", ".join(st["domains"][:5])
         return message.reply_text(
-            f"🍪 Saved cookie profile <code>{esc(name)}</code> and made it active — "
-            f"{_stats['valid']} valid cookie(s){esc(_extra)}.\n"
-            f"Domains: <code>{esc(_doms)}</code>{warn_txt}\n"
+            f"🍪 Saved cookie profile <code>{esc(name)}</code> (<b>{st['count']}</b> cookies: <code>{esc(dom_sample)}</code>) and made it active.{exp_note}\n"
             f"☁️ Mirrored to Drive: <code>AzBotData/cookies/{esc(os.path.basename(path))}</code>")
     if len(parts) > 1:
         name = parts[1].strip()
@@ -513,7 +409,17 @@ def _settings_kb(chat_id):
         [InlineKeyboardButton(f"☁️ Drive ({len(config.DRIVE_ACCOUNTS)} account"
                               f"{'s' if len(config.DRIVE_ACCOUNTS) != 1 else ''}) ▸",
                               callback_data="acctmenu")],
+        [InlineKeyboardButton(f"✂️ Split size: {state.get_split_size_mb(chat_id)} MB",
+                              callback_data="splitsize_menu"),
+         InlineKeyboardButton("✏️ Custom", callback_data="splitsize_custom")],
     ]
+    from . import seedr_driver
+    _tmode = state.get_torrent_mode(chat_id).upper()
+    _n_sd = len(seedr_driver.list_account_names())
+    rows.append([InlineKeyboardButton(
+        f"🌱 Seedr ({_n_sd}) • Torrent: {_tmode} ▸",
+        callback_data="seedrmenu",
+    )])
     return InlineKeyboardMarkup(rows)
 
 def _settings_text(chat_id):
@@ -544,7 +450,12 @@ def _settings_text(chat_id):
     )
     extra = (f"\n\n☁️ <b>Drive</b>: {len(config.DRIVE_ACCOUNTS)} account(s), "
              f"this chat uploads to <code>{esc(acct)}</code>.")
-    return f"⚙️ <b>Settings</b> <i>(this chat only)</i>\n\n{clean_line}\n\n{doc_line}\n\n{album_line}{extra}"
+    split_line = (f"\n✂️ <b>Split size</b>: Telegram uploads are split into "
+                  f"{state.get_split_size_mb(chat_id)} MB parts (inline <code>-s 500m</code> also works).")
+    from . import seedr_driver
+    torrent_line = (f"\n🧲 <b>Torrent</b>: <code>{esc(state.get_torrent_mode(chat_id).upper())}</code> "
+                    f"({len(seedr_driver.list_account_names())} Seedr account(s))")
+    return f"⚙️ <b>Settings</b> <i>(this chat only)</i>\n\n{clean_line}\n\n{doc_line}\n\n{album_line}{extra}{split_line}{torrent_line}"
 
 @app.on_message(filters.command("settings") & Authorized)
 @guarded
@@ -745,6 +656,43 @@ def cb_toggle_albums(client, cq):
     safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
 
 
+SPLIT_SIZES_MB = [50, 100, 250, 500, 1000, 1500, 1900, 2000]
+
+
+@app.on_callback_query(filters.regex(r"^splitsize_menu$"))
+@guarded
+def cb_splitsize_menu(client, cq):
+    chat_id = cq.message.chat.id
+    cur = state.get_split_size_mb(chat_id)
+    nxt = next((s for s in SPLIT_SIZES_MB if s > cur), SPLIT_SIZES_MB[0])
+    state.set_split_size_mb(chat_id, nxt)
+    cq.answer(f"Split size {nxt} MB")
+    safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
+
+
+@app.on_callback_query(filters.regex(r"^splitsize_custom$"))
+@guarded
+def cb_splitsize_custom(client, cq):
+    chat_id = cq.message.chat.id
+    state.set_awaiting_input(chat_id, "split_size_mb", None)
+    safe_edit(cq, "✂️ Reply with the split size in MB (10–2000), e.g. <code>500</code> (or wait 2 minutes to cancel).")
+    cq.answer()
+
+
+def handle_split_size_input(client, message):
+    """Pending 'split_size_mb' text from /settings → custom split size."""
+    raw = (message.text or "").strip().lower().replace("mb", "").replace("m", "").strip()
+    try:
+        mb = int(float(raw))
+    except (TypeError, ValueError):
+        return message.reply_text("❌ That doesn't look like a number — split size unchanged.")
+    state.set_split_size_mb(message.chat.id, mb)
+    real = state.get_split_size_mb(message.chat.id)
+    return message.reply_text(
+        f"✂️ Split size set to <code>{real} MB</code>. Tap /settings to change it again.",
+        reply_markup=_settings_kb(message.chat.id))
+
+
 @app.on_message(filters.command(["allow", "ban"]) & AdminOnly)
 @guarded
 def cmd_access(client, message):
@@ -801,7 +749,7 @@ def cmd_mirror_leech(client, message):
 
     /igm <profile> — Instagram archive → Drive (per-type subfolders)
     /igl <profile> — Instagram archive → Telegram"""
-    from .utils import parse_payload, split_ytdlp_format, split_dash_args
+    from .utils import parse_payload, split_ytdlp_format, split_dash_args, split_size_arg
     cmd = message.command[0]
     dest = "drive" if cmd in ("m", "zm", "y", "ytdl", "ym") else "telegram"
     zip_output = cmd in ("zm", "zl")
@@ -819,6 +767,11 @@ def cmd_mirror_leech(client, message):
     # raw yt-dlp format selector: trailing " -f <selector>" (their own -f
     # syntax, verbatim). Consumed here so rename/folder parsing never sees it.
     raw, ytdlp_format = split_ytdlp_format(raw)
+    # Inline `-s 500m`: sets this chat's split-size preference (persisted;
+    # change it anytime in /settings → ✂️ Split size).
+    raw, _sb = split_size_arg(raw)
+    if _sb:
+        state.set_split_size_mb(message.chat.id, _sb // (1024 * 1024))
 
     links, rename, folder = parse_payload(raw)
 
@@ -937,7 +890,7 @@ def _dispatch_one(client, message, cmd, url, dest, zip_output, rename=None, fold
         from .handlers_subproc import queue_subprocess_job
         return queue_subprocess_job(client, message, "torrent", url,
                                      dest=dest, zip_output=zip_output,
-                                     extra_args=extra_args)
+                                     extra_args=extra_args, folder=folder)
 
     host = _host_of(url)
     if any(host == h or host.endswith("." + h) for h in config.IG_HOSTS):
@@ -1348,7 +1301,7 @@ def dispatch_link(client, message, url, dest, zip_output=False, rename=None, fol
     if url.startswith("magnet:") or url.lower().endswith(".torrent"):
         from .handlers_subproc import queue_subprocess_job
         return queue_subprocess_job(client, message, "torrent", url, dest, zip_output,
-                                     extra_args=extra_args)
+                                     extra_args=extra_args, folder=folder)
 
     # Google Drive — file, folder, uc, open?id and usercontent download
     # forms. A recognized link ALWAYS routes to the Drive pipeline here;
@@ -2043,7 +1996,7 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
         elif file_kb:
             batch_done_kb = file_kb
             try:
-                app.edit_message_reply_markup(chat_id, msg_id, reply_markup=batch_done_kb)
+                client.edit_message_reply_markup(chat_id, msg_id, reply_markup=batch_done_kb)
             except Exception as e:
                 logger.warning(f"batch per-link buttons skipped: {e}")
 
@@ -2099,6 +2052,8 @@ def auto_leech(client, message):
         if kind == "unzipmulti_collect":
             from .handlers_zip import handle_multi_collect
             return handle_multi_collect(client, message, target)
+        if kind == "split_size_mb":
+            return handle_split_size_input(client, message)
 
     # Live shell owns plain text while a session is open (admin only) —
     # this is what makes /sh a continuous terminal instead of one-shot runs.
@@ -2111,14 +2066,22 @@ def auto_leech(client, message):
     # The old order grabbed the URL from raw text before stripping
     # "| rename" / "-f <selector>", so "https://x/v|Name" captured "|Name"
     # inside the URL and 404'd. Same order as cmd_mirror_leech.
-    from .utils import parse_payload, split_ytdlp_format
+    from .utils import parse_payload, split_ytdlp_format, split_size_arg
     text, ytdlp_format = split_ytdlp_format(text)
+    text, _sb = split_size_arg(text)
+    if _sb:
+        state.set_split_size_mb(message.chat.id, _sb // (1024 * 1024))
     _links, rename, folder = parse_payload(text)
 
-    # Zip-multi session: bare link texts are COLLECTED, not leeched.
+    # Zip-multi / unzip-multi sessions: bare link texts are COLLECTED,
+    # not leeched.
     if state.get_zip_multi(message.chat.id):
         from .handlers_zip import handle_zip_multi_collect
         if handle_zip_multi_collect(client, message):
+            return
+    if state.get_unzip_multi(message.chat.id):
+        from .handlers_zip import handle_multi_collect
+        if handle_multi_collect(client, message):
             return
 
     magnet = config.MAGNET_RE.search(text)

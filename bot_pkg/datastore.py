@@ -294,6 +294,8 @@ def restore_all_local():
         pulled.append("users")
     if pull_datafile("overrides.json", OVERRIDES_PATH()):
         pulled.append("overrides")
+    if pull_datafile("seedr_tokens.json", os.path.join(config.DATA_DIR, "seedr_tokens.json")):
+        pulled.append("seedr_tokens")
     os.makedirs(config.COOKIES_DIR, exist_ok=True)
     for name in list_remote_files("cookies"):
         local = os.path.join(config.COOKIES_DIR, name)
