@@ -273,6 +273,10 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     disp = None
+    # Per-job merged cookie copy next to task_dir (gallery-dl writes back
+    # to its cookie file; inside task_dir the dispatcher would send it).
+    cookie = state.write_merged_cookie(
+        chat_id, os.path.join(config.DOWNLOAD_DIR, f".cookies-{task_id}.txt"))
     try:
         # Shared-media attachments (in-app share button) arrive as signed
         # CDN URLs (scontent-*.cdninstagram.com / lookaside.fbsbx.com /
@@ -299,7 +303,6 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
                 tail.append(f"direct download failed: {e}")
         else:
             args = ["gallery-dl", "--dest", task_dir] + GDL_TUNING_ARGS
-            cookie = state.active_cookie_file(chat_id)
             if cookie:
                 args += ["--cookies", cookie]
             args.append(url)
@@ -349,5 +352,10 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     finally:
         if disp is not None:
             disp.stop()
+        if cookie:
+            try:
+                os.remove(cookie)
+            except OSError:
+                pass
         state.drop_job(task_id)
         shutil.rmtree(task_dir, ignore_errors=True)

@@ -248,6 +248,7 @@ def start():
                 BotCommand("unzip", "Extract .zip/.rar/.7z → chat"),
                 BotCommand("unzipm", "Extract archive → Drive"),
                 BotCommand("unzipmulti", "Collect multi-part archive & extract"),
+                BotCommand("zipmulti", "Collect files/links → one zip"),
                 BotCommand("drive", "Browse & manage Google Drive"),
                 BotCommand("drivesearch", "Search files in Google Drive"),
                 BotCommand("px", "Reply to a file → pixeldrain public link"),

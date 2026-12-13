@@ -12,6 +12,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg aria2 p7zip-full zip wget curl ca-certificates gcc python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# deno — JS runtime yt-dlp needs to solve YouTube's JS bot/signature
+# challenges on recent builds (valid cookies alone no longer suffice).
+# Installed to /usr/local so `deno` lands on PATH at /usr/local/bin/deno.
+RUN DENO_INSTALL=/usr/local sh -c "$(curl -fsSL https://deno.land/install.sh)" \
+    && deno --version
+
 WORKDIR /app
 COPY requirements.txt .
 # No `|| echo` swallowing: if a dependency fails to install, the BUILD fails

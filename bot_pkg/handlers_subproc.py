@@ -5,7 +5,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, state, drive, uploader, log
 from .core import app
-from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, autoclean_if_enabled, guarded, esc, split_dash_args, file_anchor, done_kb as mk_kb
+from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, fmt_time, autoclean_if_enabled, guarded, esc, split_dash_args, file_anchor, done_kb as mk_kb
 from .dispatcher import LiveDispatcher
 from .handlers_core import Authorized, cancel_kb
 
@@ -13,16 +13,72 @@ logger = log.get(__name__)
 
 # Percentage is OPTIONAL: while aria2c fetches magnet metadata it prints
 # "[#abc 0B/0B CN:8 DL:0B]" with no "(NN%)" — requiring it made the whole
-# metadata phase invisible.
-ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?.*?DL:([\d.]+\w+)")
+# metadata phase invisible. CN/SD/UL are peers/seeds/upload-speed when
+# aria2c prints them (torrent downloads); absent for plain HTTP.
+ARIA2_PROGRESS_RE = re.compile(
+    r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?"
+    r"(?:\s+CN:(\d+))?(?:\s+SD:(\d+))?.*?DL:([\d.]+\w+)(?:\s+UL:([\d.]+\w+))?"
+)
 ETA_RE = re.compile(r"ETA:(\S+)")
+FILE_RE = re.compile(r"^\s*FILE:\s*(.+)$")
+
+_TRACKER_CACHE = {"ts": 0.0, "val": ""}
+
+
+def _bt_trackers():
+    """Fresh public tracker list (ngosang/trackerslist), cached 6h.
+    Many magnets carry no/weak trackers — without these, DHT-only
+    discovery is slow and zero-peer torrents look dead."""
+    now = time.time()
+    if _TRACKER_CACHE["val"] and now - _TRACKER_CACHE["ts"] < 6 * 3600:
+        return _TRACKER_CACHE["val"]
+    try:
+        import requests as _rq
+        r = _rq.get(
+            "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
+            timeout=10,
+        )
+        if r.ok:
+            lst = [ln.strip() for ln in r.text.splitlines() if ln.strip()]
+            if lst:
+                _TRACKER_CACHE.update(ts=now, val=",".join(lst))
+    except Exception as e:
+        logger.debug(f"tracker fetch skipped: {e}")
+    return _TRACKER_CACHE["val"]
 
 
 def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
     if cmd == "torrent":
-        return ["aria2c", "--seed-time=0", "--file-allocation=none",
-                "--summary-interval=1", "--max-connection-per-server=8",
-                "-d", task_dir, url]
+        # WZML-X-style BT tuning: DHT (persisted across runs so the routing
+        # table is warm), PEX/LPD discovery, unlimited peers, and
+        # --bt-request-peer-speed-limit raised from aria2's 50K default
+        # (past 50KB/s aria2 otherwise stops asking peers for more pieces).
+        # --max-connection-per-server is HTTP-only and useless here.
+        try:
+            os.makedirs(config.DATA_DIR, exist_ok=True)
+        except OSError:
+            pass
+        args = ["aria2c", "--seed-time=0", "--file-allocation=none",
+                "--allow-overwrite=true", "--follow-torrent=true",
+                "--enable-dht=true",
+                f"--dht-file-path={os.path.join(config.DATA_DIR, 'dht.dat')}",
+                "--enable-peer-exchange=true", "--bt-enable-lpd=true",
+                "--bt-max-peers=0", "--bt-request-peer-speed-limit=50M",
+                "--bt-tracker-connect-timeout=15", "--bt-tracker-timeout=15",
+                "--bt-stop-timeout=300",
+                "--summary-interval=2",
+                "-d", task_dir]
+        _trk = _bt_trackers()
+        if _trk:
+            args.append(f"--bt-tracker={_trk}")
+        if cookie_file:
+            # Login-walled .torrent URLs (tracker/http seeds) need the jar;
+            # aria2c matches cookies per-domain itself.
+            args += ["--load-cookies", cookie_file]
+        if extra_args:
+            args += list(extra_args)
+        args.append(url)
+        return args
     if cmd == "gallery":
         from .handlers_instagram import GDL_TUNING_ARGS
         args = ["gallery-dl", "--dest", task_dir] + list(GDL_TUNING_ARGS)
@@ -149,7 +205,11 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                        file_anchor=None, input_file=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
-    cookie_file = state.active_cookie_file(chat_id)
+    # Merged jar as a per-job temp copy NEXT TO task_dir (never the master
+    # profile path — gallery-dl/aria2c write back to their cookie file,
+    # and inside task_dir the dispatcher would upload it as a download).
+    cookie_file = state.write_merged_cookie(
+        chat_id, os.path.join(config.DOWNLOAD_DIR, f".cookies-{task_id}.txt"))
     # per-URL download-archive ledger (IG-index mechanism, generic): mounted
     # by _build_args for gallery jobs; mirrored to Drive after the run so it
     # survives redeploys — re-running the same URL fetches only NEW items.
@@ -158,9 +218,13 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                               f"g_{_hl.md5(url.encode()).hexdigest()}.txt")
     # Zipped output waits for the whole job then uploads one file, so it
     # doesn't make sense to also live-stream individual files as they land.
+    # Torrent: NO live watching — BitTorrent writes pieces out-of-order
+    # into final filenames, so a >2s peer pause made the watcher upload
+    # a half-downloaded file and DELETE it under aria2c. Torrent files
+    # are submitted explicitly after the process exits (below).
     disp = None if zip_output else LiveDispatcher(
         client, chat_id, msg_id, task_dir, dest, reply_to=file_anchor,
-        task_id=task_id, folder=folder)
+        task_id=task_id, folder=folder, watch=(cmd != "torrent"))
     full_log = []
     try:
         args = _build_args(cmd, input_file or url, task_dir, cookie_file, extra_args)
@@ -207,6 +271,8 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
 
         last_edit = 0.0
         last_walk = [0.0]
+        t_start = time.time()
+        torrent_name = ""
         try:
             for line in iter(proc.stdout.readline, ""):
                 last_activity[0] = time.time()
@@ -214,25 +280,45 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                     break
                 full_log.append(line.rstrip())
                 now = time.time()
+                if cmd == "torrent":
+                    # FILE: lines sit OUTSIDE the summary blocks — capture
+                    # them regardless of the edit throttle so the status
+                    # card can show the torrent/file name.
+                    fm = FILE_RE.match(line)
+                    if fm:
+                        torrent_name = os.path.basename(fm.group(1).strip())
+                        continue
                 if now - last_edit < 3:
                     continue
                 m = ARIA2_PROGRESS_RE.search(line) if cmd == "torrent" else None
                 if cmd == "torrent" and not m:
-                    # aria2c's 1s summary block starts with header lines
+                    # aria2c's summary block starts with header lines
                     # ("*** Download Progress Summary ***", blanks) BEFORE
                     # the "[#… DL:…]" line. Burning the 3s cooldown on the
                     # header skipped the progress line every single block —
                     # last_edit may only be set once a line actually matched.
                     continue
                 last_edit = now
-                if m and cmd == "torrent":
-                    done, total, pct, spd = m.groups()
-                    pct_val = float(pct) if pct is not None else 0.0
+                if cmd == "torrent":
+                    done, total, pct, cn, sd, dl_spd, ul_spd = m.groups()
                     eta_m = ETA_RE.search(line)
-                    eta = eta_m.group(1) if eta_m else "?"
-                    throttled_edit(client, chat_id, msg_id,
-                                    f"⬇️ Torrent\n{bar(pct_val, 100)}\n<code>{esc(done)}/{esc(total)}</code> • {esc(spd)}/s • ETA {esc(eta)}",
-                                    markup=cancel_kb(task_id))
+                    eta = eta_m.group(1) if eta_m else "—"
+                    elapsed = fmt_time(int(now - t_start))
+                    is_meta = total == "0B" and pct is None
+                    stage = ("🧲 <b>Fetching magnet metadata…</b>" if is_meta
+                             else "⬇️ <b>Torrent Downloading</b>")
+                    name_line = f"📄 <code>{esc(torrent_name[:80])}</code>\n" if torrent_name else ""
+                    pct_val = float(pct) if pct is not None else 0.0
+                    throttled_edit(
+                        client, chat_id, msg_id,
+                        f"{stage}\n{name_line}"
+                        f"{bar(pct_val, 100)}\n"
+                        f"📦 <code>{esc(done)} / {esc(total)}</code>\n"
+                        f"⬇️ <code>{esc(dl_spd)}/s</code> • ⬆️ <code>{esc(ul_spd or '0B')}/s</code>\n"
+                        f"🌱 Seeds: <code>{sd or '0'}</code> • 👥 Peers: <code>{cn or '0'}</code>\n"
+                        f"⏳ ETA: <code>{esc(eta)}</code> • ⏱ <code>{esc(elapsed)}</code>",
+                        markup=cancel_kb(task_id),
+                    )
                 elif cmd == "gallery":
                     # gallery-dl emits NO percentage (total unknown), so a
                     # fake bar would lie — show a live count+size tracker
@@ -394,6 +480,21 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                     pass
 
         throttled_edit(client, chat_id, msg_id, "☁️ Uploading results…", markup=cancel_kb(task_id), force=True)
+        if cmd == "torrent":
+            # watch=False job: nothing submitted itself while aria2c ran.
+            # The process has exited — every file left is complete. Submit
+            # them all now (finalize() only waits + flushes submissions;
+            # its force-scan runs only when a watcher thread exists).
+            for _r, _, _fs in os.walk(task_dir):
+                for _fn in _fs:
+                    if _fn.lower().endswith((".aria2", ".torrent")):
+                        continue
+                    _fp = os.path.join(_r, _fn)
+                    try:
+                        if os.path.getsize(_fp) > 0:
+                            disp.submit(_fp)
+                    except OSError:
+                        pass
         sent, errors = disp.finalize(timeout=1800)
 
         if state.is_cancelled(task_id):
@@ -428,6 +529,11 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         if input_file:
             try:
                 os.remove(input_file)
+            except OSError:
+                pass
+        if cookie_file:
+            try:
+                os.remove(cookie_file)
             except OSError:
                 pass
         if disp is not None:

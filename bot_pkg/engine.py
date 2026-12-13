@@ -1,4 +1,4 @@
-import os, time, re, subprocess, shutil, requests, mimetypes
+import io, os, time, re, subprocess, shutil, requests, mimetypes
 
 from yt_dlp import YoutubeDL
 
@@ -50,9 +50,31 @@ def _curl_cffi_available():
         return _curl_cffi_available._ok
 
 
+class _YdlLogger:
+    """Forwards yt-dlp warnings/errors into the bot log — filtered:
+    warnings only when cookie-related (extractor noise stays hidden, as
+    no_warnings used to), errors always. Without this, a cookie file
+    yt-dlp fails to parse loads ZERO cookies and the warning vanished,
+    looking exactly like 'cookies were never sent'."""
+
+    def debug(self, msg, *a, **k):
+        logger.debug(f"yt-dlp: {msg}")
+
+    def info(self, msg, *a, **k):
+        logger.debug(f"yt-dlp: {msg}")
+
+    def warning(self, msg, *a, **k):
+        if "cookie" in str(msg).lower():
+            logger.warning(f"yt-dlp: {msg}")
+
+    def error(self, msg, *a, **k):
+        logger.error(f"yt-dlp: {msg}")
+
+
 def _ydl_base_opts(chat_id, outtmpl, impersonate=None):
     opts = {
-        "quiet": True, "no_warnings": True, "noprogress": True,
+        "quiet": True, "no_warnings": False, "noprogress": True,
+        "logger": _YdlLogger(),
         "nocheckcertificate": True, "geo_bypass": True,
         "socket_timeout": 30, "retries": 10, "fragment_retries": 10,
         "outtmpl": outtmpl,
@@ -97,9 +119,16 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None):
         # thumbs. Prefer an embedded thumbnail when converting.
         "postprocessors": [{"key": "FFmpegMetadata", "add_metadata": True}],
     }
-    ck = state.active_cookie_file(chat_id)
-    if ck:
-        opts["cookiefile"] = ck
+    # In-memory MERGED jar (all profiles, active wins) as a text stream:
+    # yt-dlp dumps its possibly-stripped jar back to `cookiefile` on close,
+    # so a real path let every probe/download corrupt the master profile
+    # (and concurrent jobs truncated each other's file). A StringIO absorbs
+    # the write-back and is discarded. NOTE: a stream is consumed by the
+    # first YoutubeDL that loads it — callers reusing one opts dict for a
+    # second YoutubeDL must seek(0) first (see download()'s flat pre-check).
+    _merged = state.merged_cookie_text(chat_id)
+    if _merged:
+        opts["cookiefile"] = io.StringIO(_merged)
     if config.YT_DLP_OPTIONS:
         opts.update(config.YT_DLP_OPTIONS)
     # Browser impersonation — OPT-IN per caller, never global: yt-dlp warns
@@ -421,7 +450,8 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
             # construction is a silent no-op, the hook never fires, and no
             # entry ever streams (the 'NoneType.finalize' crash).
             try:
-                flat = YoutubeDL(opts).extract_info(url, download=False, process=False)
+                with YoutubeDL(opts) as _flat_ydl:
+                    flat = _flat_ydl.extract_info(url, download=False, process=False)
                 is_playlist = bool(flat) and flat.get("_type") in ("playlist", "multi_video")
             except Exception as e:
                 logger.debug(f"[{task_id}] flat pre-check skipped: {e}")
@@ -429,6 +459,15 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
             if is_playlist:
                 opts["postprocessor_hooks"] = [_on_pp]
                 logger.info(f"[{task_id}] playlist detected — streaming entries as they finish")
+        # The flat pre-check consumed the cookie StringIO (stream load
+        # leaves it at EOF — and its close may have written back into it);
+        # rewind so the main extraction actually sends cookies.
+        _cf = opts.get("cookiefile")
+        if _cf is not None and hasattr(_cf, "seek"):
+            try:
+                _cf.seek(0)
+            except Exception:
+                pass
         opts["progress_hooks"] = [hook]
         try:
             with YoutubeDL(opts) as ydl:
@@ -608,11 +647,45 @@ def _server_name_via_get(url):
     return None
 
 
+def _merged_cookie_path(chat_id, task_id, dest_dir):
+    """Temp merged-cookie file for aria2c (--load-cookies needs a path).
+    Lives NEXT TO dest_dir (never inside it — download_direct collects
+    files from dest_dir and a cookie file there would be mistaken for
+    the download). Caller deletes it."""
+    text = state.merged_cookie_text(chat_id)
+    if not text:
+        return None
+    parent = os.path.dirname(os.path.abspath(dest_dir))
+    p = os.path.join(parent, f".cookies-{task_id}.txt")
+    try:
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return p
+    except OSError:
+        return None
+
+
 def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
                     progress_prefix_fn=None):
     """Direct file link — downloaded via aria2c (16 connections) when available,
     with an automatic pure-Python requests streaming fallback when aria2c is
-    not installed on the server."""
+    not installed on the server. Authenticated links get the merged cookie
+    jar on BOTH paths (requests CookieJar / aria2c --load-cookies)."""
+    cookie_path = _merged_cookie_path(chat_id, task_id, dest_dir)
+    try:
+        return _download_direct_inner(url, chat_id, msg_id, task_id, client,
+                                      dest_dir, label, progress_prefix_fn,
+                                      cookie_path)
+    finally:
+        if cookie_path:
+            try:
+                os.remove(cookie_path)
+            except OSError:
+                pass
+
+
+def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
+                           progress_prefix_fn=None, cookie_path=None):
     os.makedirs(dest_dir, exist_ok=True)
     fname, _is_direct = probe_direct(url)
     if fname:
@@ -622,9 +695,20 @@ def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
     # ── Path A: Pure-Python streaming fallback when aria2c is missing ────────
     if not shutil.which("aria2c"):
         logger.info(f"[{task_id}] aria2c not found — using Python requests stream for {url}")
-        with requests.get(url, stream=True, timeout=60, allow_redirects=True, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/125.0.0.0 Safari/537.36"
-        }) as r:
+        # Merged cookie jar for login-walled direct links. No hardcoded
+        # User-Agent (stale Chrome/125 over Python TLS is a fingerprint
+        # mismatch against modern browser cookies — requests' own is used).
+        _jar = None
+        if cookie_path:
+            try:
+                import http.cookiejar as _cj
+                _jar = _cj.MozillaCookieJar(cookie_path)
+                _jar.load(ignore_discard=True, ignore_expires=True)
+            except Exception as e:
+                logger.warning(f"[{task_id}] direct-download cookie load failed: {e}")
+                _jar = None
+        with requests.get(url, stream=True, timeout=60, allow_redirects=True,
+                          cookies=_jar) as r:
             r.raise_for_status()
             if not fname:
                 cd = r.headers.get("content-disposition", "")
@@ -681,6 +765,8 @@ def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
         "--file-allocation=none", "--auto-file-renaming=false",
         "-d", dest_dir, url,
     ]
+    if cookie_path:
+        args += ["--load-cookies", cookie_path]
     if fname:
         args += ["-o", fname]
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

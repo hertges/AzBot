@@ -320,6 +320,71 @@ def active_cookie_file(chat_id):
     p = cookie_path(name)
     return p if os.path.exists(p) else None
 
+
+def merged_cookie_text(chat_id):
+    """Merge ALL saved profiles into one clean Netscape string (the chat's
+    active profile wins on duplicate (domain, name) keys).
+
+    WZML-X feeds every tool one unified cookies.txt and lets the tool pick
+    matching domains — with a single active profile, an `ig` profile sent
+    to YouTube (or vice versa) matched ZERO cookies. Expired rows are
+    dropped. Returns None when no profile has any usable cookie."""
+    import time as _t
+    active = get_prefs(chat_id).get("active_cookie", "global")
+    try:
+        names = list_cookie_profiles()
+    except OSError:
+        return None
+    ordered = [n for n in sorted(names) if n != active]
+    if active in names:
+        ordered.append(active)
+    seen = {}
+    now = _t.time()
+    for name in ordered:
+        p = cookie_path(name)
+        try:
+            with open(p, "r", encoding="utf-8-sig", errors="replace") as fh:
+                lines = fh.read().replace("\r\n", "\n").replace("\r", "\n").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            line = raw.strip()
+            if not line:
+                continue
+            httponly = line.startswith("#HttpOnly_")
+            if line.startswith("#") and not httponly:
+                continue
+            body = line[len("#HttpOnly_"):] if httponly else line
+            parts = body.split("\t")
+            if len(parts) < 7:
+                continue
+            try:
+                exp = int(parts[4] or 0)
+            except ValueError:
+                exp = 0
+            if exp and exp <= now:
+                continue
+            seen[(parts[0], parts[5])] = line
+    if not seen:
+        return None
+    return "# Netscape HTTP Cookie File\n" + "\n".join(seen.values()) + "\n"
+
+
+def write_merged_cookie(chat_id, dest_path):
+    """Write the merged jar to dest_path for subprocess tools (gallery-dl,
+    aria2c — they need a real file). Returns dest_path, or None when there
+    are no cookies. Callers OWN the file: delete it when the job ends
+    (it contains session cookies)."""
+    text = merged_cookie_text(chat_id)
+    if not text:
+        return None
+    try:
+        with open(dest_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return dest_path
+    except OSError:
+        return None
+
 def rename_cookie_profile(chat_id, old_name, new_name):
     old_path, new_path = cookie_path(old_name), cookie_path(new_name)
     if not os.path.exists(old_path):
@@ -327,6 +392,10 @@ def rename_cookie_profile(chat_id, old_name, new_name):
     if os.path.exists(new_path):
         return False, "A profile with that name already exists."
     os.rename(old_path, new_path)
+    # Datastore sync: without this the OLD name stays in AzBotData and
+    # restore_cookies() resurrects it after a restart, next to the new one.
+    mirror_cookie(new_name)
+    unmirror_cookie(old_name)
     # Only updates *this* chat's pointer — other chats using the same
     # profile name will just see it as missing until they switch again.
     if get_prefs(chat_id).get("active_cookie") == old_name:
@@ -404,6 +473,45 @@ def add_unzip_multi_part(chat_id, msg):
 def pop_unzip_multi(chat_id):
     with _unzip_multi_lock:
         return _unzip_multi.pop(chat_id, None)
+
+# ── Zip-multi collection session (/zipmulti /zipmultim) ───────────────────
+# chat_id -> {"dest", "rename", "folder", "sources": [(kind, obj)...],
+#             "bytes": int, "status_id": int, "ts": float}
+# The user sends/forwards files, photos, videos or links one by one; each
+# is collected (handlers_zip.handle_zip_multi_collect via the media
+# handler + auto_leech's text hook), then a 🗜/☁️ button zips everything.
+_zip_multi = {}
+_zip_multi_lock = threading.Lock()
+ZIP_MULTI_TTL = 1800
+
+def set_zip_multi(chat_id, dest, rename, folder, status_id):
+    with _zip_multi_lock:
+        _zip_multi[chat_id] = {
+            "dest": dest, "rename": rename, "folder": folder,
+            "sources": [], "bytes": 0, "status_id": status_id, "ts": time.time(),
+        }
+
+def get_zip_multi(chat_id):
+    with _zip_multi_lock:
+        s = _zip_multi.get(chat_id)
+        if s and time.time() - s["ts"] > ZIP_MULTI_TTL:
+            _zip_multi.pop(chat_id, None)
+            return None
+        return s
+
+def add_zip_multi_item(chat_id, kind, obj, size_b=0):
+    with _zip_multi_lock:
+        s = _zip_multi.get(chat_id)
+        if not s:
+            return 0, 0
+        s["sources"].append((kind, obj))
+        s["bytes"] += int(size_b or 0)
+        s["ts"] = time.time()
+        return len(s["sources"]), s["bytes"]
+
+def pop_zip_multi(chat_id):
+    with _zip_multi_lock:
+        return _zip_multi.pop(chat_id, None)
 
 # ── Drive browser: per-chat folder navigation + short-lived listing cache ──
 # Full folder contents are fetched once and paginated client-side (see

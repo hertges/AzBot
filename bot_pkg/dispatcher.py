@@ -147,6 +147,14 @@ class LiveDispatcher:
                         # anything visible under its final name is COMPLETE.
                         continue
                     fp = os.path.join(root, f)
+                    # BitTorrent/aria2 safety: a data file whose ".aria2"
+                    # control sibling exists is still downloading (pieces
+                    # land out-of-order under the FINAL name), and a
+                    # ".torrent" file is torrent metadata — never content.
+                    # The .aria2-sibling check alone makes a mid-transfer
+                    # torrent file un-grabbable even by a 2s-idle scan.
+                    if f.lower().endswith(".torrent") or os.path.exists(fp + ".aria2"):
+                        continue
                     if fp in self.seen:
                         continue
                     try:

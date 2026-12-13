@@ -175,7 +175,10 @@ HELP = {
             "<code>/zipl</code> — gather files into ONE archive, sent to this chat:\n"
             "• reply to a file → zip it\n"
             "• pass direct links: <code>/zipl link1 link2 | myname.zip</code>\n"
-            "<code>/zipm</code> — same but the archive goes to Drive (<code>#folder</code> works)\n\n"
+            "<code>/zipm</code> — same but the archive goes to Drive (<code>#folder</code> works)\n"
+            "<code>/zipmulti</code> / <code>/zipmultim</code> — interactive collector: send/forward "
+            "files, photos, videos or links one by one, then tap a destination button. "
+            "Replying to an album zips the whole group; <code>| name.zip</code> always applies.\n\n"
             "<code>/unzip</code> / <code>/unzipl</code> — reply to an archive "
             "(<code>.zip .rar .7z .tar…</code>) or pass its link: every inner file is "
             "sent to this chat. If the reply is already a .zip it's sent as-is (no double-zip).\n"
@@ -247,48 +250,106 @@ def cb_help(client, cq):
     safe_edit(app, cq.message.chat.id, cq.message.id, HELP.get(section, "?"), reply_markup=kb)
 
 
-def _validate_cookie_file(path):
-    """Normalizes + sanity-checks a freshly uploaded Netscape cookies.txt.
-    Returns (valid_rows, warnings:list[str]). Normalizes CRLF→LF in place
-    (Windows-exported files otherwise parse with stray \\r in values).
-    Warns when: no valid tab-separated 7-field rows at all, an Instagram
-    sessionid cookie is absent, or it is expired. Never raises."""
+def _normalize_cookie_file(path):
+    """Normalize a freshly uploaded cookie file IN PLACE and report stats.
+
+    Handles what browsers/extensions actually produce: UTF-8 BOM, CRLF,
+    Cookie-Editor JSON dumps (converted to Netscape), a missing
+    `# Netscape HTTP Cookie File` header, malformed rows, and expired
+    cookies (dropped). Returns (stats, warnings) where stats has
+    valid/expired counts, per-domain valid counts, and whether a JSON
+    conversion happened. Never raises."""
+    import json as _json
+    stats = {"valid": 0, "expired": 0, "domains": {}, "converted": False}
     warnings = []
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
-        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-        if raw != text.encode("utf-8", errors="replace"):
-            try:
-                with open(path, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(text)
-            except OSError:
-                pass
     except OSError as e:
-        return 0, [f"couldn't read the file back ({e})"]
-    valid = 0
-    ig_session = None   # expiry epoch of instagram sessionid (0 = session cookie)
+        return stats, [f"couldn't read the file back ({e})"]
+    text = raw.decode("utf-8-sig", errors="replace")  # utf-8-sig strips a BOM
     now = time.time()
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        fields = line.split("\t")
-        if len(fields) < 7:
-            continue
-        valid += 1
-        domain, name = fields[0], fields[5]
+    seen = {}          # (domain, name) -> line, last wins
+    _ig = {"session": None, "expired": False}  # instagram sessionid state
+
+    def _keep(line):
+        body = line[len("#HttpOnly_"):] if line.startswith("#HttpOnly_") else line
+        parts = body.split("\t")
+        if len(parts) < 7:
+            return
+        domain, name = parts[0], parts[5]
+        try:
+            exp = int(parts[4] or 0)
+        except ValueError:
+            exp = 0
         if name == "sessionid" and "instagram.com" in domain:
-            try:
-                ig_session = int(fields[4] or 0)
-            except ValueError:
-                ig_session = 0
-    if valid == 0:
-        warnings.append("⚠️ This doesn't look like a Netscape cookies.txt (no valid tab-separated cookie rows) — yt-dlp/gallery-dl will probably reject it. Export it from the browser again.")
-    elif ig_session is None:
+            if exp and exp <= now:
+                _ig["expired"] = True
+            else:
+                _ig["session"] = exp
+        if exp and exp <= now:
+            stats["expired"] += 1
+            return
+        seen[(domain, name)] = line
+
+    stripped = text.strip()
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            data = _json.loads(stripped)
+            items = data if isinstance(data, list) else data.get("cookies") or data.get("data") or []
+            if not isinstance(items, list):
+                raise ValueError("not a cookie array")
+        except Exception:
+            warnings.append("⚠️ This looks like JSON but couldn't be parsed as a cookie dump — export Netscape cookies.txt from the browser instead.")
+            items = None
+        if items is not None:
+            stats["converted"] = True
+            for c in items:
+                if not isinstance(c, dict):
+                    continue
+                domain = str(c.get("domain") or "")
+                name = str(c.get("name") or "")
+                if not domain or not name:
+                    continue
+                include_sub = domain.startswith(".") or bool(c.get("includeSubdomains") or c.get("hostOnly") is False)
+                path_v = str(c.get("path") or "/")
+                secure = c.get("secure") in (True, "TRUE", "true")
+                exp = c.get("expirationDate") or c.get("expires") or c.get("expiry") or 0
+                try:
+                    exp = int(exp)
+                except (TypeError, ValueError):
+                    exp = 0
+                httponly = bool(c.get("httpOnly"))
+                line = "\t".join([domain, "TRUE" if include_sub else "FALSE", path_v,
+                                  "TRUE" if secure else "FALSE", str(exp), name,
+                                  str(c.get("value") or "")])
+                _keep(("#HttpOnly_" if httponly else "") + line)
+    else:
+        for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#") and not line.startswith("#HttpOnly_"):
+                continue
+            _keep(line)
+
+    for (domain, _name) in seen:
+        stats["domains"][domain] = stats["domains"].get(domain, 0) + 1
+    stats["valid"] = len(seen)
+    # Header is ALWAYS line 1 now; expired/malformed rows are gone.
+    out = "# Netscape HTTP Cookie File\n" + "".join(l + "\n" for l in seen.values())
+    try:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(out)
+    except OSError:
+        pass
+    if stats["valid"] == 0:
+        warnings.append("⚠️ This doesn't look like a cookie file (no valid cookie rows) — yt-dlp/gallery-dl will reject it. Export a Netscape cookies.txt from the browser again.")
+    elif _ig["expired"]:
+        warnings.append("⚠️ The Instagram <code>sessionid</code> in this file is EXPIRED (dropped) — log in again in the browser and re-export.")
+    elif _ig["session"] is None and any("instagram.com" in d for d in stats["domains"]):
         warnings.append("⚠️ No Instagram <code>sessionid</code> cookie found — private IG/stories will fail until you export a logged-in instagram.com cookie.")
-    elif ig_session and ig_session <= now:
-        warnings.append("⚠️ The Instagram <code>sessionid</code> in this file is EXPIRED — log in again in the browser and re-export.")
-    return valid, warnings
+    return stats, warnings
 
 
 @app.on_message(filters.command("cookie") & Authorized)
@@ -300,13 +361,29 @@ def cmd_cookie(client, message):
         name = parts[1].strip() if len(parts) > 1 else "global"
         path = state.cookie_path(name)
         client.download_media(doc_msg, file_name=path)
-        _nvalid, _warns = _validate_cookie_file(path)
+        _stats, _warns = _normalize_cookie_file(path)
+        warn_txt = ("\n" + "\n".join(_warns)) if _warns else ""
+        if not _stats["valid"]:
+            # Don't activate (or keep) a profile tools will parse as zero
+            # cookies — that was the silent "cookies not sent" failure.
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return message.reply_text(
+                f"❌ That file has no usable cookies, so nothing was saved.{warn_txt}")
         state.set_pref(message.chat.id, "active_cookie", name)
         state.mirror_cookie(name)   # persist to Drive datastore
-        logger.info(f"chat {message.chat.id} saved cookie profile '{name}' ({_nvalid} valid rows)")
-        warn_txt = ("\n" + "\n".join(_warns)) if _warns else ""
+        logger.info(f"chat {message.chat.id} saved cookie profile '{name}' "
+                    f"({_stats['valid']} valid, {_stats['expired']} expired dropped)")
+        _doms = ", ".join(f"{d}:{n}" for d, n in
+                          sorted(_stats["domains"].items(), key=lambda kv: -kv[1])[:6])
+        _extra = (f" ({_stats['expired']} expired dropped)" if _stats["expired"] else "")
+        _extra += " (converted from JSON)" if _stats["converted"] else ""
         return message.reply_text(
-            f"🍪 Saved cookie profile <code>{esc(name)}</code> and made it active.{warn_txt}\n"
+            f"🍪 Saved cookie profile <code>{esc(name)}</code> and made it active — "
+            f"{_stats['valid']} valid cookie(s){esc(_extra)}.\n"
+            f"Domains: <code>{esc(_doms)}</code>{warn_txt}\n"
             f"☁️ Mirrored to Drive: <code>AzBotData/cookies/{esc(os.path.basename(path))}</code>")
     if len(parts) > 1:
         name = parts[1].strip()
@@ -763,30 +840,29 @@ def cmd_mirror_leech(client, message):
         reply = message.reply_to_message
         reply_text = (reply.text or reply.caption) if reply else None
         if reply and reply.media:
-            if cmd == "torrent":
-                # "/torrent" replied to an uploaded .torrent FILE (not a
-                # magnet/URL): download the .torrent itself and hand the
-                # local path to aria2c — re-uploading the .torrent file as
-                # media (the generic branch below) would just send the
-                # torrent file back untouched.
-                doc = getattr(reply, "document", None)
-                tname = (getattr(doc, "file_name", "") or "") if doc else ""
-                if tname.lower().endswith(".torrent"):
-                    os.makedirs(config.DOWNLOAD_DIR, exist_ok=True)
-                    tpath = os.path.join(config.DOWNLOAD_DIR,
-                                         f"{new_task_id()}.torrent")
-                    try:
-                        path = client.download_media(reply, file_name=tpath)
-                    except Exception as e:
-                        return message.reply_text(
-                            f"❌ Couldn't download that .torrent file: {esc(str(e)[:140])}")
-                    if not path or not os.path.exists(path):
-                        return message.reply_text("❌ Couldn't download that .torrent file.")
-                    from .handlers_subproc import queue_subprocess_job
-                    return queue_subprocess_job(client, message, "torrent", tname,
-                                                 dest=dest, zip_output=zip_output,
-                                                 extra_args=extra_cli_args,
-                                                 input_file=path)
+            # ANY of /torrent /m /l … replied to an uploaded .torrent FILE
+            # (not a magnet/URL): download the .torrent itself and hand
+            # the local path to aria2c (job deletes it in its finally) —
+            # the generic branch below would just re-upload the .torrent
+            # file back untouched.
+            doc = getattr(reply, "document", None)
+            tname = (getattr(doc, "file_name", "") or "") if doc else ""
+            if tname.lower().endswith(".torrent"):
+                os.makedirs(config.DOWNLOAD_DIR, exist_ok=True)
+                tpath = os.path.join(config.DOWNLOAD_DIR,
+                                     f"{new_task_id()}.torrent")
+                try:
+                    path = client.download_media(reply, file_name=tpath)
+                except Exception as e:
+                    return message.reply_text(
+                        f"❌ Couldn't download that .torrent file: {esc(str(e)[:140])}")
+                if not path or not os.path.exists(path):
+                    return message.reply_text("❌ Couldn't download that .torrent file.")
+                from .handlers_subproc import queue_subprocess_job
+                return queue_subprocess_job(client, message, "torrent", tname,
+                                             dest=dest, zip_output=zip_output,
+                                             extra_args=extra_cli_args, folder=folder,
+                                             input_file=path)
             # "/m #folder" / "/m | name" as a REPLY to a file: the args
             # apply to the re-uploaded media — they used to be silently
             # dropped here, so #folder mirrored to Drive root.
@@ -2038,6 +2114,12 @@ def auto_leech(client, message):
     from .utils import parse_payload, split_ytdlp_format
     text, ytdlp_format = split_ytdlp_format(text)
     _links, rename, folder = parse_payload(text)
+
+    # Zip-multi session: bare link texts are COLLECTED, not leeched.
+    if state.get_zip_multi(message.chat.id):
+        from .handlers_zip import handle_zip_multi_collect
+        if handle_zip_multi_collect(client, message):
+            return
 
     magnet = config.MAGNET_RE.search(text)
     if magnet:

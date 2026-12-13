@@ -17,6 +17,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from . import config, state, log, uploader, drive
 from .state import CancelledError, set_unzip_multi, get_unzip_multi, \
     add_unzip_multi_part, pop_unzip_multi
+from .state import set_zip_multi, get_zip_multi, add_zip_multi_item, pop_zip_multi
 from .core import app
 from .utils import (new_task_id, throttled_edit, fmtsz, guarded, esc,
                     autoclean_if_enabled, zip_dir, parse_payload, progress_line,
@@ -405,12 +406,15 @@ def handle_multi_collect(client, message, _target=None):
         pass  # count is still tracked even if the edit is throttled
 
 
-@app.on_message(filters.document & Authorized)
+@app.on_message((filters.document | filters.video | filters.photo | filters.audio) & Authorized)
 @guarded
 def doc_multi_collect(client, message):
-    """Documents sent during an active /unzipmulti session are collected
-    here (auto_leech's filters.text can't see file messages)."""
-    handle_multi_collect(client, message)
+    """Media sent during an active /unzipmulti or /zipmulti session is
+    collected here (auto_leech's filters.text can't see file messages)."""
+    if get_unzip_multi(message.chat.id):
+        return handle_multi_collect(client, message)
+    if get_zip_multi(message.chat.id):
+        return handle_zip_multi_collect(client, message)
 
 
 @app.on_callback_query(filters.regex(r"^uzmcancel$"))
@@ -452,6 +456,90 @@ def cb_unzip_multi_done(client, cq):
                             dest, sess.get("folder"), file_anchor(cq.message))))
 
 
+def _zm_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🗜 Zip → Telegram", callback_data="zmdone:telegram"),
+         InlineKeyboardButton("☁️ Zip → Drive", callback_data="zmdone:drive")],
+        [InlineKeyboardButton("✖ Cancel", callback_data="zmcancel")],
+    ])
+
+
+def handle_zip_multi_collect(client, message):
+    """Collect one item (media message or link text) for /zipmulti.
+    Returns True when something was collected. Called from the media
+    handler above and from auto_leech for plain-text link messages."""
+    chat_id = message.chat.id
+    sess = get_zip_multi(chat_id)
+    if not sess:
+        return False
+    added = False
+    last_label = ""
+    n, total_b = len(sess["sources"]), sess["bytes"]
+    if getattr(message, "media", None):
+        media = message.document or message.video or message.audio or message.photo
+        if isinstance(media, list):  # photo → list of PhotoSizes, largest last
+            media = media[-1] if media else None
+        fsize = getattr(media, "file_size", 0) or 0 if media else 0
+        last_label = (getattr(media, "file_name", None) or "media") if media else "media"
+        n, total_b = add_zip_multi_item(chat_id, "msg", message, fsize)
+        added = True
+    else:
+        for u in config.URL_RE.findall(message.text or ""):
+            u = u.rstrip(").,]>\"'")
+            n, total_b = add_zip_multi_item(chat_id, "url", u, 0)
+            last_label = u[:60]
+            added = True
+    if not added:
+        return False
+    throttled_edit(
+        client, chat_id, sess["status_id"],
+        f"🗜 <b>Zip-multi</b> — collecting…\n\n"
+        f"📥 <b>{n}</b> item(s) collected • {fmtsz(total_b)}\n"
+        f"<code>{esc(last_label)}</code>",
+        markup=_zm_kb(),
+    )
+    return True
+
+
+@app.on_callback_query(filters.regex(r"^zmcancel$"))
+@guarded
+def cb_zip_multi_cancel(client, cq):
+    sess = pop_zip_multi(cq.message.chat.id)
+    if not sess:
+        return cq.answer("No active session.", show_alert=True)
+    cq.answer("Cancelled")
+    try:
+        app.edit_message_text(cq.message.chat.id, sess["status_id"],
+                              "🛑 Zip-multi session cancelled.")
+    except Exception:
+        pass
+
+
+@app.on_callback_query(filters.regex(r"^zmdone:(telegram|drive)$"))
+@guarded
+def cb_zip_multi_done(client, cq):
+    dest = cq.data.split(":", 1)[1]
+    if dest == "drive" and not drive.enabled():
+        return cq.answer("Drive is not configured.", show_alert=True)
+    chat_id = cq.message.chat.id
+    sess = pop_zip_multi(chat_id)
+    if not sess or not sess["sources"]:
+        return cq.answer("Send at least one file or link first.", show_alert=True)
+    cq.answer("Starting zip job…")
+    task_id = new_task_id()
+    status = cq.message.reply_text(
+        f"📦 Queued multi-zip ({len(sess['sources'])} items) → {config.DEST_LABEL[dest]}",
+        reply_markup=cancel_kb(task_id),
+    )
+    task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
+    state.register_job(task_id, chat_id, status.id, "zip", task_dir)
+    state.task_queue.put((
+        run_zip_job,
+        (client, chat_id, status.id, sess["sources"], task_id, cq.message.id,
+         dest, sess.get("rename"), sess.get("folder"), file_anchor(cq.message)),
+    ))
+
+
 @app.on_message(filters.command(["unzip", "unzipl", "unzipm", "unzipmulti"]) & Authorized)
 @guarded
 def cmd_unzip(client, message):
@@ -471,9 +559,9 @@ def cmd_unzip(client, message):
     if message.command[0] == "unzipmulti":
         parts = message.text.split(maxsplit=1)
         folder = parts[1].strip().lstrip("#") if len(parts) > 1 else None
-        set_unzip_multi(message.chat.id, dest, folder, 0)
-        state.set_awaiting_input(message.chat.id, "unzipmulti_collect", None)
-        return message.reply_text(
+        # status_id MUST be the real message id (was 0 — the live counter
+        # in handle_multi_collect edited message 0 and silently failed).
+        status = message.reply_text(
             "📦 <b>Unzip-multi session started</b>\n\n"
             "Send or forward the archive PARTS one by one — each document is "
             "collected and counted. When all parts are in, tap ✅ <b>Done</b> "
@@ -484,6 +572,9 @@ def cmd_unzip(client, message):
                 InlineKeyboardButton("✅ Done — extract", callback_data="uzmdone"),
                 InlineKeyboardButton("✖ Cancel", callback_data="uzmcancel"),
             ]]))
+        set_unzip_multi(message.chat.id, dest, folder, status.id)
+        state.set_awaiting_input(message.chat.id, "unzipmulti_collect", None)
+        return status
 
     from .utils import parse_payload
     links, rename, folder = parse_payload(message.text.split(maxsplit=1)[1]
@@ -1103,6 +1194,30 @@ def run_unzip_url_job(client, chat_id, msg_id, url, task_id, reply_to,
         shutil.rmtree(task_dir, ignore_errors=True)
 
 
+@app.on_message(filters.command(["zipmulti", "zipmultim"]) & Authorized)
+@guarded
+def cmd_zipmulti(client, message):
+    """/zipmulti (→Telegram) / /zipmultim (→Drive): interactive collector —
+    send/forward files, photos, videos or links one by one, then tap a
+    destination button to zip everything into ONE archive. The initial
+    command may carry links + `| rename #folder` (shared payload grammar);
+    the button tapped at the end decides the final destination."""
+    dest = "drive" if message.command[0] == "zipmultim" else "telegram"
+    if dest == "drive" and not drive.enabled():
+        return message.reply_text("☁️ Drive isn't configured — use <code>/zipmulti</code> instead.")
+    raw = message.text.split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    links, rename, folder = parse_payload(raw)
+    status = message.reply_text(
+        "🗜 <b>Zip-multi session started</b>\n\n"
+        "Send or forward files, photos, videos, or links one by one. "
+        "When everything is in, tap a destination button below to zip & upload.",
+        reply_markup=_zm_kb(),
+    )
+    set_zip_multi(message.chat.id, dest, rename, folder, status.id)
+    for u in links:
+        add_zip_multi_item(message.chat.id, "url", u, 0)
+
+
 # ── /zip — gather files (reply media, multiple replies, or links) → one zip ──
 
 @app.on_message(filters.command(["zipl", "zipm"]) & Authorized)
@@ -1118,12 +1233,22 @@ def cmd_zip(client, message):
 
     sources = []          # either ("msg", Message) or ("url", str)
     reply = message.reply_to_message
-    if reply and reply.media and not (reply.text or reply.caption):
-        sources.append(("msg", reply))
+    if reply and reply.media:
+        # A caption on the replied file does NOT disqualify it (the old
+        # `and not (reply.text or reply.caption)` rejected every captioned
+        # file). Album replies zip the WHOLE media group, not one member.
+        if getattr(reply, "media_group_id", None):
+            try:
+                for gm in client.get_media_group(message.chat.id, reply.id):
+                    if gm.media:
+                        sources.append(("msg", gm))
+            except Exception:
+                sources.append(("msg", reply))
+        else:
+            sources.append(("msg", reply))
     elif reply:
-        m = config.URL_RE.search(reply.text or reply.caption or "")
-        if m:
-            links.append(m.group(0).rstrip(").,]>\"'"))
+        for u in config.URL_RE.findall(reply.text or reply.caption or ""):
+            links.append(u.rstrip(").,]>\"'"))
     for u in links:
         sources.append(("url", u))
 
@@ -1132,8 +1257,7 @@ def cmd_zip(client, message):
             "⚠️ Reply to one or more files with <code>/zip</code>, or pass link(s):\n"
             "<code>/zip &lt;link1&gt; &lt;link2&gt; | name.zip</code>")
 
-    if len(links) > 1 and rename:
-        rename = None  # ambiguous for batch — keep auto names
+    # `| name.zip` always names the archive — even with several links.
     task_id = new_task_id()
     tag = "→☁️ Drive" if dest == "drive" else "→📱 Telegram"
     label = f"<code>{esc(rename)}</code>" if rename else f"— <code>{esc(task_id)}</code>"
@@ -1161,8 +1285,27 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
                            f"⬇️ Gathering source {i}/{total_src}…", markup=cancel_kb(task_id))
             try:
                 if kind == "msg":
-                    fp = client.download_media(obj, file_name=os.path.join(work, ""))
+                    # Download into a per-source subfolder first: two
+                    # Telegram files with the SAME name would otherwise
+                    # overwrite each other in `work` before zipping.
+                    # Then move into the zip root, deduping the basename.
+                    sub = os.path.join(work, f"m{i:03d}")
+                    os.makedirs(sub, exist_ok=True)
+                    fp = client.download_media(obj, file_name=os.path.join(sub, ""))
                     if fp:
+                        _base = os.path.basename(fp)
+                        _dst = os.path.join(work, _base)
+                        if os.path.exists(_dst):
+                            _stem, _ext = os.path.splitext(_base)
+                            _n = 2
+                            while os.path.exists(_dst):
+                                _dst = os.path.join(work, f"{_stem} ({_n}){_ext}")
+                                _n += 1
+                        try:
+                            os.replace(fp, _dst)
+                            fp = _dst
+                        except OSError:
+                            pass
                         got.append(fp)
                 else:
                     from . import engine

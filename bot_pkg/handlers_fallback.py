@@ -11,7 +11,7 @@ KNOWN_COMMANDS = [
     "start", "help", "id", "whoami", "m", "l", "zm", "zl", "yt", "y", "ytdl", "ytdlleech", "yl", "ym", "ytm", "ytl",
     "ig", "igm", "igl", "igindex", "igindexes", "directdownload", "ddownload",
     "torrent",
-    "zipl", "zipm", "unzip", "unzipl", "unzipm", "unzipmulti",
+    "zipl", "zipm", "zipmulti", "zipmultim", "unzip", "unzipl", "unzipm", "unzipmulti",
     "gallery", "g", "galleryl", "gm", "gallerym", "galleryz", "galleryzm",
     "clone", "clonem",
     "px", "pxlist", "ua", "ualist",
