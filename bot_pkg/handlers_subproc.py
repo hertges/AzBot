@@ -470,7 +470,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             try:
                 zip_dir(task_dir, zpath)
                 zip_size = os.path.getsize(zpath)
-                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (`{fmtsz(zip_size)}`)", markup=cancel_kb(task_id), force=True)
+                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(zip_size)}</code>)", markup=cancel_kb(task_id), force=True)
                 done_kb = None
                 link = None
                 if dest == "telegram":

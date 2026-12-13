@@ -32,11 +32,11 @@ _lock = threading.Lock()
 def save_settings():
     with _lock:
         _save_json(config.SETTINGS_FILE, _settings)
-    # Mirror to Drive (AzBotData/settings.json) — best-effort, never blocks.
+    # Mirror to Drive (AzBotData/settings.json) — debounced so rapid
+    # /settings taps coalesce into a single upload.
     try:
         from . import datastore
-        import threading as _th
-        _th.Thread(target=datastore.push_settings, daemon=True).start()
+        datastore.push_settings_debounced()
     except Exception:
         pass
 

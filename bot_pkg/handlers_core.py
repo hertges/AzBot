@@ -237,7 +237,9 @@ HELP = {
               "<code>/allow &lt;id&gt;</code> / <code>/ban &lt;id&gt;</code> — access control\n"
               "<code>/igtoken &lt;token&gt;</code> — replace the Instagram token (validated, "
               "message deleted) · <code>/igtoken refresh</code> · <code>/igtoken status</code>\n"
-              "<code>/seedrlogin [name]</code> — link a Seedr account via device code (saved to Drive)"),
+              "<code>/seedrlogin [name]</code> — link Seedr via device code (saved to Drive)\n"
+              "<code>/seedrlogin &lt;email&gt; &lt;pass&gt; [name]</code> — direct Seedr login (msg auto-deleted)\n"
+              "<code>/seedrlogin token &lt;tok&gt; [name]</code> — import a Seedr token"),
 }
 
 
@@ -697,7 +699,7 @@ def handle_split_size_input(client, message):
 @guarded
 def cmd_access(client, message):
     if message.chat.type.name != "PRIVATE":
-        return message.reply_text("⚠️ `/allow` and `/ban` only work in a private chat with me.")
+        return message.reply_text("⚠️ <code>/allow</code> and <code>/ban</code> only work in a private chat with me.")
     parts = message.text.split()
     if len(parts) != 2:
         return message.reply_text("Usage: <code>/allow &lt;user_id&gt;</code> or <code>/ban &lt;user_id&gt;</code>")

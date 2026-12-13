@@ -15,12 +15,54 @@ logger = log.get(__name__)
 _pending_logins = {}  # token -> {"device_code", "name", "chat_id", "msg_id", "ts"}
 
 
-# ── /seedrlogin [name] (AdminOnly — NOT in BotCommand menu; listed in /help) ─
+# ── /seedrlogin [name | email pass [name] | token <tok> [name]] (AdminOnly) ─
 @app.on_message(filters.command("seedrlogin") & AdminOnly)
 @guarded
 def cmd_seedrlogin(client, message):
-    parts = message.text.split(maxsplit=1)
-    name = parts[1].strip() if len(parts) > 1 else f"seedr{len(seedr_driver.list_account_names()) + 1}"
+    parts = message.text.split()[1:]
+    # /seedrlogin token <b64_or_json> [name]
+    if len(parts) >= 2 and parts[0].lower() == "token":
+        tok_str = parts[1].strip()
+        name = parts[2].strip() if len(parts) > 2 else f"seedr{len(seedr_driver.list_account_names()) + 1}"
+        try:
+            message.delete()
+        except Exception:
+            pass
+        try:
+            saved = seedr_driver.token_login(tok_str, name)
+            return client.send_message(
+                message.chat.id,
+                f"✅ Seedr account <code>{esc(saved)}</code> verified, saved, and mirrored to Drive.",
+            )
+        except Exception as e:
+            return client.send_message(
+                message.chat.id,
+                f"❌ Seedr token login failed: <code>{esc(str(e)[:200])}</code>",
+            )
+
+    # /seedrlogin <email> <password> [name]
+    if len(parts) >= 2 and "@" in parts[0]:
+        email, password = parts[0].strip(), parts[1].strip()
+        name = parts[2].strip() if len(parts) > 2 else f"seedr{len(seedr_driver.list_account_names()) + 1}"
+        try:
+            message.delete()
+        except Exception:
+            pass
+        wait_msg = client.send_message(message.chat.id, f"🌱 Logging into Seedr as <code>{esc(name)}</code>…")
+        try:
+            saved = seedr_driver.password_login(email, password, name)
+            return safe_edit(
+                wait_msg,
+                f"✅ Seedr account <code>{esc(saved)}</code> verified, saved, and mirrored to Drive.",
+            )
+        except Exception as e:
+            return safe_edit(
+                wait_msg,
+                f"❌ Seedr login failed: <code>{esc(str(e)[:200])}</code>",
+            )
+
+    # /seedrlogin [name] — device-code flow
+    name = parts[0].strip() if parts else f"seedr{len(seedr_driver.list_account_names()) + 1}"
     _start_login_flow(client, message.chat.id, name, reply_msg=message)
 
 
@@ -97,9 +139,10 @@ def _render_seedr_settings(cq):
     for name in accts:
         try:
             info = seedr_driver.list_contents(name)
-            usage = f"{fmtsz(info['space_used'])} / {fmtsz(info['space_max'])}"
+            free = max(0, info["space_max"] - info["space_used"])
+            usage = f"🟢 {fmtsz(info['space_used'])} / {fmtsz(info['space_max'])} ({fmtsz(free)} free)"
         except Exception:
-            usage = "offline/expired"
+            usage = "🔴 offline/expired"
         lines.append(f"• <code>{esc(name)}</code> — {usage}")
         row = [InlineKeyboardButton(f"📂 {name}", callback_data=f"sdbr:{name}:0")]
         if seedr_driver.is_saved_account(name):
@@ -164,7 +207,23 @@ def cmd_seedr(client, message):
 
 def _browse_view(acct, folder_id=None):
     fid = None if folder_id in (None, "", "0") else str(folder_id)
-    info = seedr_driver.list_contents(acct, folder_id=fid)
+    try:
+        info = seedr_driver.list_contents(acct, folder_id=fid)
+    except Exception as e:
+        err_text = (
+            f"🌱 <b>Seedr: {esc(acct)}</b>\n\n"
+            f"❌ <b>Authentication / API error:</b>\n"
+            f"<code>{esc(str(e)[:200])}</code>\n\n"
+            f"Run <code>/seedrlogin</code> (or <code>/seedrlogin &lt;email&gt; &lt;password&gt;</code>) "
+            f"to re-authenticate this account."
+        )
+        rows = [[
+            InlineKeyboardButton("🔄 Retry", callback_data=f"sdbr:{acct}:{fid or 0}"),
+            InlineKeyboardButton("⚙️ Settings", callback_data="seedrmenu"),
+        ]]
+        if seedr_driver.is_saved_account(acct):
+            rows.append([InlineKeyboardButton(f"🗑 Remove {acct}", callback_data=f"sddelacct:{acct}")])
+        return err_text, InlineKeyboardMarkup(rows)
     lines = [
         f"🌱 <b>Seedr: {esc(acct)}</b>",
         f"💾 <code>{fmtsz(info['space_used'])}</code> / <code>{fmtsz(info['space_max'])}</code>",

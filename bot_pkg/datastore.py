@@ -112,6 +112,57 @@ def _upload_inner(local_path, rel_path):
             return False
 
 
+def _download_by_id(file_id, local_path, label=None):
+    """GET a file directly by Drive file_id into local_path (skips the
+    extra files().list lookup). Atomic via .part + os.replace."""
+    try:
+        with drive.api_locked():
+            srv = drive.get_service(_account())
+            if not srv:
+                return False
+            from googleapiclient.http import MediaIoBaseDownload
+            request = srv.files().get_media(fileId=file_id)
+            os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+            tmp = local_path + ".part"
+            with open(tmp, "wb") as fh:
+                downloader = MediaIoBaseDownload(fh, request)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk(num_retries=2)
+            os.replace(tmp, local_path)
+            return True
+    except Exception as e:
+        logger.warning(f"datastore: pull {label or file_id} failed: {e}")
+        return False
+
+
+def _list_folder_items(folder_id):
+    """Returns {name: (file_id, mimeType)} for all non-trashed children."""
+    out = {}
+    try:
+        with drive.api_locked():
+            srv = drive.get_service(_account())
+            if not srv or not folder_id:
+                return out
+            q = f"'{folder_id}' in parents and trashed = false"
+            token = None
+            while True:
+                res = srv.files().list(
+                    q=q,
+                    fields="nextPageToken, files(id, name, mimeType)",
+                    pageSize=500,
+                    pageToken=token,
+                ).execute()
+                for f in res.get("files", []):
+                    out[f["name"]] = (f["id"], f.get("mimeType", ""))
+                token = res.get("nextPageToken")
+                if not token:
+                    break
+    except Exception as e:
+        logger.warning(f"datastore: list_folder_items({folder_id}) failed: {e}")
+    return out
+
+
 def _download(remote_name, folder_id, local_path):
     """GET a file by name from folder_id into local_path. Returns True if
     found+written. Serialized like every other datastore access (the
@@ -128,17 +179,8 @@ def _download(remote_name, folder_id, local_path):
             files = res.get("files", [])
             if not files:
                 return False
-            from googleapiclient.http import MediaIoBaseDownload
-            request = srv.files().get_media(fileId=files[0]["id"])
-            os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
-            tmp = local_path + ".part"
-            with open(tmp, "wb") as fh:
-                downloader = MediaIoBaseDownload(fh, request)
-                done = False
-                while not done:
-                    _, done = downloader.next_chunk(num_retries=2)
-            os.replace(tmp, local_path)
-            return True
+            fid = files[0]["id"]
+        return _download_by_id(fid, local_path, label=remote_name)
     except Exception as e:
         logger.warning(f"datastore: pull {remote_name} failed: {e}")
         return False
@@ -200,9 +242,25 @@ def delete_remote_index(chat_id, basename):
         return False
 
 
+_settings_timer = None
+_settings_timer_lock = threading.Lock()
+
+
 def push_settings():
     """Upload settings.json into AzBotData/. Called (async) after every save."""
     return _upload(config.SETTINGS_FILE, "settings.json")
+
+
+def push_settings_debounced(delay=2.0):
+    """Coalesce rapid settings changes (e.g. multiple /settings taps) into
+    a single Drive upload instead of N back-to-back uploads."""
+    global _settings_timer
+    with _settings_timer_lock:
+        if _settings_timer is not None:
+            _settings_timer.cancel()
+        _settings_timer = threading.Timer(delay, push_settings)
+        _settings_timer.daemon = True
+        _settings_timer.start()
 
 
 def pull_settings_if_missing():
@@ -286,32 +344,59 @@ def delete_remote_datafile(rel_path):
 
 def restore_all_local():
     """Boot-time: pull down every missing local piece from AzBotData/ —
-    settings.json, users.json, overrides.json, cookies/*.txt."""
+    settings.json, users.json, overrides.json, seedr_tokens.json, rclone.conf,
+    cookies/*.txt, indexes/*.txt. Batch lists folders once for maximum speed."""
     pulled = []
-    if pull_datafile("settings.json", config.SETTINGS_FILE):
-        pulled.append("settings")
-    if pull_datafile("users.json", config.USERS_FILE):
-        pulled.append("users")
-    if pull_datafile("overrides.json", OVERRIDES_PATH()):
-        pulled.append("overrides")
-    if pull_datafile("seedr_tokens.json", os.path.join(config.DATA_DIR, "seedr_tokens.json")):
-        pulled.append("seedr_tokens")
-    os.makedirs(config.COOKIES_DIR, exist_ok=True)
-    for name in list_remote_files("cookies"):
-        local = os.path.join(config.COOKIES_DIR, name)
-        if pull_datafile(f"cookies/{name}", local):
-            pulled.append(f"cookie:{name}")
-    # IG index ledgers too — without this, a redeploy starts with an empty
-    # local indexes/ dir and /igindex only shows ledgers that some past
-    # archive run happened to pull on demand (user-reported: stories showed,
-    # highlights didn't, though both existed in AzBotData/indexes/).
-    os.makedirs(config.INDEX_DIR, exist_ok=True)
-    for name in list_remote_files("indexes"):
-        if not name.endswith(".txt"):
-            continue
-        local = os.path.join(config.INDEX_DIR, name)
-        if pull_datafile(f"indexes/{name}", local):
-            pulled.append(f"index:{name}")
+    root_folder = _ensure_path("")
+    if not root_folder:
+        return pulled
+
+    root_items = _list_folder_items(root_folder)
+    # 1. Root-level data files
+    data_files = [
+        ("settings.json", config.SETTINGS_FILE, "settings"),
+        ("users.json", config.USERS_FILE, "users"),
+        ("overrides.json", OVERRIDES_PATH(), "overrides"),
+        ("seedr_tokens.json", os.path.join(config.DATA_DIR, "seedr_tokens.json"), "seedr_tokens"),
+        ("rclone.conf", os.path.join(config.DATA_DIR, "rclone.conf"), "rclone_conf"),
+    ]
+    for rname, lpath, tag in data_files:
+        if not os.path.exists(lpath) and rname in root_items:
+            fid, _ = root_items[rname]
+            if _download_by_id(fid, lpath, label=rname):
+                pulled.append(tag)
+
+    # 2. Cookies folder (reuse folder ID from root_items if present)
+    cookies_folder = root_items.get("cookies", (None, ""))[0]
+    if cookies_folder:
+        os.makedirs(config.COOKIES_DIR, exist_ok=True)
+        cookie_items = _list_folder_items(cookies_folder)
+        for cname, (cfid, _) in cookie_items.items():
+            lpath = os.path.join(config.COOKIES_DIR, cname)
+            if not os.path.exists(lpath):
+                if _download_by_id(cfid, lpath, label=f"cookies/{cname}"):
+                    pulled.append(f"cookie:{cname}")
+
+    # 3. Indexes folder — sync missing ledgers in a background thread so bot
+    # startup isn't blocked when there are many index files; individual
+    # runs also pull on-demand via state.ig_index_exists / list_ig_indexes.
+    indexes_folder = root_items.get("indexes", (None, ""))[0]
+    if indexes_folder:
+        def _bg_restore_indexes(fid=indexes_folder):
+            os.makedirs(config.INDEX_DIR, exist_ok=True)
+            index_items = _list_folder_items(fid)
+            n = 0
+            for iname, (ifid, _) in index_items.items():
+                if not iname.endswith(".txt"):
+                    continue
+                lpath = os.path.join(config.INDEX_DIR, iname)
+                if not os.path.exists(lpath):
+                    if _download_by_id(ifid, lpath, label=f"indexes/{iname}"):
+                        n += 1
+            if n:
+                logger.info(f"datastore: background-restored {n} index file(s)")
+        threading.Thread(target=_bg_restore_indexes, daemon=True).start()
+
     if pulled:
         logger.info(f"datastore: restored from Drive: {', '.join(pulled)}")
     return pulled
