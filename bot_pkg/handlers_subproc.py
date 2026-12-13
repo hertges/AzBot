@@ -239,15 +239,14 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         if cmd == "torrent":
             from . import seedr_driver
             _tmode = state.get_torrent_mode(chat_id)
-            _use_seedr = (_tmode == "seedr") or (_tmode == "auto" and seedr_driver.enabled())
-            if _use_seedr:
-                if not seedr_driver.enabled():
-                    return throttled_edit(
-                        client, chat_id, msg_id,
-                        "❌ Torrent mode is set to <b>Seedr</b>, but no Seedr account is logged in. "
-                        "Run <code>/seedrlogin</code> or switch to <b>aria2</b> in <code>/settings</code>.",
-                        force=True,
-                    )
+            if _tmode == "seedr" and not seedr_driver.enabled():
+                return throttled_edit(
+                    client, chat_id, msg_id,
+                    "❌ Torrent mode is set to <b>Seedr</b>, but no Seedr account is logged in. "
+                    "Run <code>/seedrlogin</code> or switch to <b>AUTO</b> / <b>aria2</b> in <code>/settings</code>.",
+                    force=True,
+                )
+            if _tmode in ("seedr", "auto") and seedr_driver.enabled():
                 try:
                     seedr_driver.download_via_seedr(
                         client, chat_id, msg_id, input_file or url, task_id, task_dir,
@@ -256,9 +255,20 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                         ),
                         cancel_kb_fn=cancel_kb,
                     )
+                    seedr_ran = True
                 except state.CancelledError:
                     return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                seedr_ran = True
+                except Exception as e:
+                    if _tmode == "auto":
+                        logger.warning(f"[{task_id}] Seedr failed ({e}) — AUTO fallback to aria2c")
+                        throttled_edit(
+                            client, chat_id, msg_id,
+                            f"⚠️ Seedr unavailable (<code>{esc(str(e)[:80])}</code>) — switching to local aria2c…",
+                            markup=cancel_kb(task_id),
+                            force=True,
+                        )
+                    else:
+                        raise
         if not seedr_ran:
             args = _build_args(cmd, input_file or url, task_dir, cookie_file, extra_args)
             # Only attach --download-archive for gallery when it's NOT a single

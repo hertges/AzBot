@@ -147,20 +147,58 @@ def start_device_login():
 
 
 def finish_device_login(device_code, name):
-    Seedr, _ = _import_seedrcc()
-    with Seedr.from_device_code(device_code) as client:
-        if not getattr(client.token, "access_token", None):
+    Seedr, Token = _import_seedrcc()
+    import httpx
+    # 1. Query Seedr API directly to inspect the exact payload
+    url = "https://www.seedr.cc/api/device/authorize"
+    params = {"device_code": device_code, "client_id": "seedr_xbmc"}
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.get(url, params=params)
+        logger.info(f"seedr: device/authorize raw status={resp.status_code} body={resp.text[:300]}")
+        try:
+            data = resp.json()
+        except Exception as e:
+            raise RuntimeError(f"Seedr API returned non-JSON: {resp.text[:200]}") from e
+
+        if isinstance(data, dict):
+            err = data.get("error")
+            if err == "authorization_pending":
+                raise RuntimeError("Authorization pending — enter the code at seedr.cc/devices first.")
+            if err:
+                raise RuntimeError(f"Seedr error: {err}")
+
+        # Seedr may return access_token under different keys or top-level string
+        access_tok = None
+        refresh_tok = None
+        if isinstance(data, dict):
+            access_tok = data.get("access_token") or data.get("token")
+            refresh_tok = data.get("refresh_token")
+        elif isinstance(data, str) and data.strip():
+            access_tok = data.strip()
+
+        if not access_tok:
+            # Try seedrcc's fallback
             try:
-                client.refresh_token()
+                with Seedr.from_device_code(device_code) as s_cli:
+                    access_tok = getattr(s_cli.token, "access_token", None)
+                    refresh_tok = getattr(s_cli.token, "refresh_token", None)
             except Exception:
                 pass
-        if not getattr(client.token, "access_token", None):
+
+        if not access_tok:
             raise RuntimeError(
-                "Seedr returned an empty access_token. "
+                f"Seedr authorized but no access_token in response: {resp.text[:150]}. "
                 "Try /seedrlogin <email> <password> [name] instead."
             )
-        client.list_contents()
-        return save_account(name, client.token)
+
+        token_obj = Token(
+            access_token=access_tok,
+            refresh_token=refresh_tok,
+            device_code=device_code,
+        )
+        with Seedr(token=token_obj) as s_cli:
+            s_cli.list_contents()
+        return save_account(name, token_obj)
 
 
 def password_login(username, password, name):

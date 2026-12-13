@@ -74,15 +74,20 @@ def _start_login_flow(client, chat_id, name, reply_msg=None):
         return reply_msg.reply_text(txt) if reply_msg else client.send_message(chat_id, txt)
 
     tok = new_task_id()
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ I entered the code", callback_data=f"sdloginok:{tok}"),
-        InlineKeyboardButton("✖ Cancel", callback_data=f"sdlogincancel:{tok}"),
-    ]])
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🌐 Open seedr.cc/devices", url=info["verification_url"]),
+            InlineKeyboardButton("✅ I entered the code", callback_data=f"sdloginok:{tok}"),
+        ],
+        [InlineKeyboardButton("✖ Cancel", callback_data=f"sdlogincancel:{tok}")],
+    ])
     text = (
         f"🌱 <b>Seedr Login</b> (account: <code>{esc(name)}</code>)\n\n"
         f"1. Open: {info['verification_url']}\n"
         f"2. Enter code: <code>{esc(info['user_code'])}</code>\n"
         f"3. Tap <b>✅ I entered the code</b> below.\n\n"
+        f"<i>Tip: You can also login directly with:</i>\n"
+        f"<code>/seedrlogin &lt;email&gt; &lt;password&gt; {esc(name)}</code>\n\n"
         f"<i>Saved to Drive (AzBotData/seedr_tokens.json) so you only log in once.</i>"
     )
     msg = reply_msg.reply_text(text, reply_markup=kb, disable_web_page_preview=True) if reply_msg \
