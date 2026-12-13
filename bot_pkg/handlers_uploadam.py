@@ -366,11 +366,13 @@ def _bridge_via_drive(client, message, reply):
         fid = info["id"]
         acct = state.get_drive_account(message.chat.id)
 
-        if drive.make_public_file(fid, public=True, account=acct) is not True:
+        res_pub = drive.make_public_file(fid, public=True, account=acct)
+        if res_pub is not True:
             drive.delete_file(fid, account=acct)
+            err_detail = "Insufficient Google Drive permissions (cannot create public link)" if res_pub is None else "Couldn't make the Drive copy public"
             return safe_edit(client, message.chat.id, status.id,
-                             "❌ Couldn't make the Drive copy public, so upload.am can't "
-                             "reach it. Copy deleted.")
+                             f"❌ {err_detail}, so upload.am can't "
+                             "reach it. Temporary Drive copy deleted.")
 
         # Direct-download URL, not the /view page: upload.am must receive the
         # bytes, and the view page is HTML. The drive.google.com/uc form
