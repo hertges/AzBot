@@ -19,7 +19,7 @@ from .state import CancelledError, set_unzip_multi, get_unzip_multi, \
     add_unzip_multi_part, add_unzip_multi_url, pop_unzip_multi
 from .state import set_zip_multi, get_zip_multi, add_zip_multi_item, pop_zip_multi
 from .core import app
-from .utils import (new_task_id, throttled_edit, fmtsz, guarded, esc,
+from .utils import (trim_url_tail, new_task_id, throttled_edit, fmtsz, guarded, esc,
                     autoclean_if_enabled, zip_dir, parse_payload, progress_line,
                     smooth_speed, file_anchor, file_md5, zip_tail_ok, done_kb as mk_kb)
 from .handlers_core import Authorized, cancel_kb, _gdrive_file_id
@@ -394,7 +394,7 @@ def handle_multi_collect(client, message, _target=None):
         added = True
     else:
         for u in config.URL_RE.findall(message.text or ""):
-            u = u.rstrip(").,]>\"'")
+            u = trim_url_tail(u)
             n = add_unzip_multi_url(chat_id, u)
             last_label = u[:60]
             added = True
@@ -502,7 +502,7 @@ def handle_zip_multi_collect(client, message):
         added = True
     else:
         for u in config.URL_RE.findall(message.text or ""):
-            u = u.rstrip(").,]>\"'")
+            u = trim_url_tail(u)
             n, total_b = add_zip_multi_item(chat_id, "url", u, 0)
             last_label = u[:60]
             added = True
@@ -605,7 +605,7 @@ def cmd_unzip(client, message):
 
     # /unzipmulti [#folder] — explicit collection session
     if message.command[0] == "unzipmulti":
-        parts = message.text.split(maxsplit=1)
+        parts = (message.text or message.caption or "").split(maxsplit=1)
         folder = parts[1].strip().lstrip("#") if len(parts) > 1 else None
         # status_id MUST be the real message id (was 0 — the live counter
         # in handle_multi_collect edited message 0 and silently failed).
@@ -628,6 +628,8 @@ def cmd_unzip(client, message):
     links, rename, folder = parse_payload(message.text.split(maxsplit=1)[1]
                                           if len(message.text.split(maxsplit=1)) > 1 else "")
     reply = message.reply_to_message
+    if not reply and message.document:
+        reply = message      # `/unzip` typed as the caption of the archive itself
 
     # (d) Drive FOLDER link → the whole volume set lives in that folder
     if links and len(links) == 1 and "drive.google.com" in links[0]:
@@ -1297,7 +1299,7 @@ def cmd_zipmulti(client, message):
     dest = "drive" if message.command[0] == "zipmultim" else "telegram"
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured — use <code>/zipmulti</code> instead.")
-    raw = message.text.split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    raw = (message.text or message.caption or "").split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
     from .utils import split_size_arg
     raw, _sb = split_size_arg(raw)
     links, rename, folder = parse_payload(raw)
@@ -1326,7 +1328,7 @@ def cmd_zip(client, message):
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured — use <code>/zipl</code> to get the archive here.")
 
-    raw = message.text.split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    raw = (message.text or message.caption or "").split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
     from .utils import split_size_arg
     raw, _sb = split_size_arg(raw)
     if _sb:
@@ -1350,7 +1352,7 @@ def cmd_zip(client, message):
             sources.append(("msg", reply))
     elif reply:
         for u in config.URL_RE.findall(reply.text or reply.caption or ""):
-            links.append(u.rstrip(").,]>\"'"))
+            links.append(trim_url_tail(u))
     for u in links:
         sources.append(("url", u))
 

@@ -149,7 +149,7 @@ def cmd_drive(client, message):
 def cmd_drivesearch(client, message):
     if _need_drive(message):
         return
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
         return message.reply_text("⚠️ <code>/drivesearch &lt;query&gt;</code>")
     q = parts[1].strip()
@@ -469,10 +469,20 @@ def handle_drive_new_folder(client, message, parent_id):
 
 # ── "Quick actions" on a mirror-completion message ──────────────────────
 
+_card_backup = {}   # (chat, msg) -> (html, markup) of a card showing a delete confirm
+
+
 @app.on_callback_query(filters.regex(r"^qdel:"))
 @guarded
 def cb_quick_delete_confirm(client, cq):
     file_id = cq.data.split(":", 1)[1]
+    try:
+        _card_backup[(cq.message.chat.id, cq.message.id)] = (
+            cq.message.text.html if cq.message.text else "", cq.message.reply_markup)
+        if len(_card_backup) > 200:
+            _card_backup.pop(next(iter(_card_backup)))
+    except Exception:
+        pass
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Yes, delete", callback_data=f"qdelok:{file_id}"),
         InlineKeyboardButton("❌ Cancel", callback_data="qcancel"),
@@ -598,5 +608,9 @@ def cb_quick_rename_prompt(client, cq):
 @app.on_callback_query(filters.regex(r"^qcancel$"))
 @guarded
 def cb_quick_cancel(client, cq):
-    safe_edit(cq, "Cancelled.")
-    cq.answer()
+    saved = _card_backup.pop((cq.message.chat.id, cq.message.id), None)
+    if saved and saved[0]:
+        safe_edit(cq, saved[0], reply_markup=saved[1], disable_web_page_preview=True)
+    else:
+        safe_edit(cq, "Cancelled.")
+    cq.answer("Kept.")

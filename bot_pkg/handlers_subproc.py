@@ -140,7 +140,11 @@ def cmd_subprocess(client, message):
         /gallery <url> -- --range 1-5 --verbose"""
     from .utils import parse_payload
     cmd = message.command[0]
-    raw = message.text.split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    _cmd_text = (message.text or message.caption or "").split(maxsplit=1)
+    raw = _cmd_text[1] if len(_cmd_text) > 1 else ""
+    if not raw.strip() and message.reply_to_message:
+        # reply mode, like /m: `/gallery` as a reply to a message holding links
+        raw = message.reply_to_message.text or message.reply_to_message.caption or ""
     raw, extra_args = split_dash_args(raw)
     links, rename, folder = parse_payload(raw)
     if not links:
@@ -224,6 +228,20 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
     import hashlib as _hl
     archive_db = os.path.join(config.INDEX_DIR,
                               f"g_{_hl.md5(url.encode()).hexdigest()}.txt")
+    # gallery-dl records an item in its archive the moment it FETCHES it. With
+    # the real ledger mounted, a cancelled / stalled / upload-failed run left
+    # every fetched item marked "done" forever — re-running the URL then
+    # downloaded nothing and there was no way to reset it. Mount a per-job
+    # COPY instead; it replaces the real ledger only when the job succeeds.
+    job_archive = f"{archive_db}.{task_id}.tmp"
+    had_ledger = os.path.exists(archive_db)
+
+    def _commit_archive():
+        try:
+            if os.path.exists(job_archive):
+                os.replace(job_archive, archive_db)
+        except OSError as _e:
+            logger.warning(f"[{task_id}] couldn't commit gallery ledger: {_e}")
     # Zipped output waits for the whole job then uploads one file, so it
     # doesn't make sense to also live-stream individual files as they land.
     # Torrent: NO live watching — BitTorrent writes pieces out-of-order
@@ -267,7 +285,12 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             # and the user didn't already pass --download-archive in extra_args.
             from .handlers_instagram import POST_RE as _IG_POST_RE
             if cmd == "gallery" and not _IG_POST_RE.search(url) and "--download-archive" not in (extra_args or []):
-                args += ["--download-archive", archive_db]
+                if had_ledger:
+                    try:
+                        shutil.copyfile(archive_db, job_archive)
+                    except OSError as _e:
+                        logger.warning(f"[{task_id}] couldn't stage ledger copy: {_e}")
+                args += ["--download-archive", job_archive]
             if not shutil.which(args[0]):
                 return throttled_edit(client, chat_id, msg_id,
                                        f"❌ <code>{esc(args[0])}</code> isn't installed on this host.", force=True)
@@ -470,7 +493,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             try:
                 zip_dir(task_dir, zpath)
                 zip_size = os.path.getsize(zpath)
-                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (`{fmtsz(zip_size)}`)", markup=cancel_kb(task_id), force=True)
+                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(zip_size)}</code>)", markup=cancel_kb(task_id), force=True)
                 done_kb = None
                 link = None
                 if dest == "telegram":
@@ -502,6 +525,8 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                     summary += f"\n{link}"
                 throttled_edit(client, chat_id, msg_id, summary, markup=done_kb, force=True)
                 autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
+                if cmd == "gallery":
+                    _commit_archive()
                 return
             finally:
                 # zpath lives OUTSIDE task_dir (so zip_dir can't zip itself);
@@ -533,9 +558,26 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         if state.is_cancelled(task_id):
             return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
 
+        if sent == 0 and errors:
+            # Files WERE downloaded — every upload failed. "Nothing downloaded"
+            # (with an empty log) sent people hunting in the wrong place.
+            return throttled_edit(
+                client, chat_id, msg_id,
+                f"❌ Downloaded, but delivery failed ({len(errors)} file(s)):\n"
+                f"<code>{esc(errors[0][:300])}</code>",
+                force=True,
+            )
         if sent == 0:
             err = _parse_aria2_error(full_log)
             log_tail = "\n".join(full_log[-15:])
+            if cmd == "gallery" and had_ledger and not err:
+                return throttled_edit(
+                    client, chat_id, msg_id,
+                    "ℹ️ Nothing new — every item at this link was already fetched on an "
+                    "earlier run.\nTo fetch everything again add "
+                    "<code>-- --download-archive /tmp/fresh.db</code> to the command.",
+                    force=True,
+                )
             return throttled_edit(
                 client, chat_id, msg_id,
                 "❌ Nothing downloaded.\n" + (f"<code>{esc(err)}</code>\n" if err else "") +
@@ -548,6 +590,8 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             summary += f"\n⚠️ {len(errors)} failed."
         throttled_edit(client, chat_id, msg_id, summary, force=True)
         autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
+        if cmd == "gallery":
+            _commit_archive()
         if cmd == "gallery" and os.path.exists(archive_db):
             try:
                 from . import datastore
@@ -565,6 +609,11 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             except OSError:
                 pass
         _ck_stack.close()
+        try:
+            if os.path.exists(job_archive):
+                os.remove(job_archive)     # staged ledger of a failed/cancelled run
+        except OSError:
+            pass
         if disp is not None:
             # stop() is a no-op when finalize() already stopped it — but on
             # an error exit (no finalize) the watcher thread would otherwise

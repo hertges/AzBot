@@ -31,7 +31,7 @@ def get_service(account=None):
     """Returns a Drive service bound to THIS thread. Each worker thread gets
     its own service instance (httplib2 objects must never be shared across
     threads); creation and refresh are serialized by _api_lock."""
-    name = account or state.DEFAULT_ACCOUNT
+    name = account or state.DEFAULT_ACCOUNT or next(iter(config.DRIVE_ACCOUNTS), None)
     if not name or name not in config.DRIVE_ACCOUNTS:
         return None
     key = (name, threading.get_ident())
@@ -118,7 +118,7 @@ def _resolve_folder(srv, name, parent_id, create=True):
             level = level.strip()
             if not level:
                 continue
-            safe = level.replace("'", "\\'")
+            safe = level.replace("\\", "\\\\").replace("'", "\\'")
             q = (f"name = '{safe}' and mimeType = 'application/vnd.google-apps.folder' "
                  f"and '{node}' in parents and trashed = false")
             res = srv.files().list(q=q, fields="files(id)", pageSize=1).execute()

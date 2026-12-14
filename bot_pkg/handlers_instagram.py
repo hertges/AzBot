@@ -129,7 +129,7 @@ def _ig_picker_kb(token):
 @guarded
 def cmd_ig(client, message):
     from .utils import parse_payload, split_dash_args
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     raw = parts[1].strip() if len(parts) > 1 else ""
     if not raw and message.reply_to_message:
         raw = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()

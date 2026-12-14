@@ -32,11 +32,11 @@ _lock = threading.Lock()
 def save_settings():
     with _lock:
         _save_json(config.SETTINGS_FILE, _settings)
-    # Mirror to Drive (AzBotData/settings.json) — best-effort, never blocks.
+    # Mirror to Drive (AzBotData/settings.json) — debounced so rapid
+    # /settings taps coalesce into a single upload.
     try:
         from . import datastore
-        import threading as _th
-        _th.Thread(target=datastore.push_settings, daemon=True).start()
+        datastore.push_settings_debounced()
     except Exception:
         pass
 
@@ -142,6 +142,7 @@ def set_drive_account(chat_id, name):
     set_pref(chat_id, "drive_account", name)
     invalidate_listing(chat_id)
     reset_drive_nav(chat_id)
+    return True   # callers (settings → Drive → account button) test the result
 
 
 # ── Multi-cloud target (Google Drive API vs rclone remote) ────────────────
@@ -185,6 +186,14 @@ def apply_name_template(chat_id, filepath):
     stem = re.sub(r"\s{2,}", " ", stem).strip(" -_.") or "file"
     new_stem = f"{tpl['prefix']}{stem}{tpl['suffix']}".strip()
     new_path = os.path.join(d, new_stem[:180] + ext)
+    # Never clobber a sibling: two different files can collapse to the same
+    # name once words are stripped ("a (1).mp4" / "a.mp4"); os.replace()
+    # would silently overwrite one of them.
+    if new_path != filepath and os.path.exists(new_path):
+        n = 2
+        while os.path.exists(os.path.join(d, f"{new_stem[:170]} ({n}){ext}")):
+            n += 1
+        new_path = os.path.join(d, f"{new_stem[:170]} ({n}){ext}")
     if new_path != filepath:
         try:
             os.replace(filepath, new_path)

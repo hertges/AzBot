@@ -87,6 +87,8 @@ def _load_overrides_into_config():
             }
             n += 1
     if n:
+        if not state.DEFAULT_ACCOUNT:
+            state.DEFAULT_ACCOUNT = next(iter(config.DRIVE_ACCOUNTS), None)
         logger.info(f"datastore: {n} Telegram-registered drive account(s) loaded")
 
 
@@ -158,7 +160,7 @@ def start_device_login(client, message, name):
 @app.on_message(filters.command(["drivelogin", "addaccount"]) & AdminOnly)
 @guarded
 def cmd_drivelogin(client, message):
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     existing = ", ".join(sorted(config.DRIVE_ACCOUNTS)) or "none"
     if len(parts) < 2 or not parts[1].strip():
         return message.reply_text(
@@ -174,7 +176,7 @@ def cmd_drivelogin(client, message):
 def cmd_tokenup(client, message):
     """Register a Drive account from a refresh token produced on a PC
     (gen_token.py) — for clients that can't use the device sign-in flow."""
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
         return message.reply_text(
             "☁️ <code>/tokenup &lt;name&gt;</code> — then paste the refresh token "

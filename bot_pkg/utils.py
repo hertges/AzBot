@@ -48,8 +48,19 @@ def parse_payload(raw):
     for u in re.findall(r"(?:magnet:\?xt=urn:btih:[A-Za-z0-9]\S*|https?://\S+)", raw):
         if u.startswith("http"):
             u = u.split("#", 1)[0]  # client-side fragment, not part of the file
-        links.append(u.rstrip(").,]>\"'"))
+        links.append(trim_url_tail(u))
     return links, rename, folder
+
+
+def trim_url_tail(u):
+    """Strips trailing punctuation that belongs to the SENTENCE, not the URL —
+    but keeps a closing ')' that balances a '(' inside the URL, so links like
+    https://en.wikipedia.org/wiki/Foo_(bar) survive intact."""
+    while u and u[-1] in ").,]>\"'":
+        if u[-1] == ")" and u.count("(") >= u.count(")"):
+            break
+        u = u[:-1]
+    return u
 
 SPLIT_SIZE_RE = re.compile(r"(?<![\w.\-])-s\s*(\d+(?:\.\d+)?)([mg])?(?![\w])", re.I)
 
@@ -101,10 +112,31 @@ def done_kb(info, rows=(), public=False):
     return InlineKeyboardMarkup([list(r) for r in rows] + ([btn] if btn else []))
 
 
+def _invalidate_pending_edit(chat_id, msg_id):
+    if not msg_id:
+        return
+    key = (chat_id, msg_id)
+    with _lock:
+        _gen[key] = _gen.get(key, 0) + 1
+        _pending.pop(key, None)
+        t = _timers.pop(key, None)
+        if t:
+            t.cancel()
+
+
 def safe_edit(client_or_query, *args, **kwargs):
-    """Like edit_message_text, but treats MESSAGE_NOT_MODIFIED as success —
-    it only means the content you wanted is already on screen, which isn't
-    an error a user should ever see reported as one."""
+    """Like edit_message_text, but treats MESSAGE_NOT_MODIFIED as success,
+    accepts (and drops) throttled_edit's `force=` kwarg, and cancels any
+    queued throttled_edit timer for the same message so a stale progress
+    frame can never overwrite a terminal card."""
+    kwargs.pop("force", None)
+    try:
+        if len(args) >= 2 and isinstance(args[0], int) and isinstance(args[1], int):
+            _invalidate_pending_edit(args[0], args[1])
+        elif hasattr(client_or_query, "message") and client_or_query.message:
+            _invalidate_pending_edit(client_or_query.message.chat.id, client_or_query.message.id)
+    except Exception:
+        pass
     try:
         return client_or_query.edit_message_text(*args, **kwargs)
     except MessageNotModified:
@@ -205,7 +237,11 @@ def guarded(fn):
             return
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(AZ_HANDLER_POOL, fn, client, update, *a, **kw)
+            # run_in_executor() takes positional args only — functools.partial
+            # keeps any keyword args a handler is ever invoked with from
+            # raising TypeError before the handler even starts.
+            await loop.run_in_executor(
+                AZ_HANDLER_POOL, functools.partial(fn, client, update, *a, **kw))
         except Exception as e:
             logger.exception(f"handler {fn.__name__} raised")
             try:
@@ -243,8 +279,14 @@ def fmtsz(b):
     if not b or b <= 0:
         return "0 B"
     n = ("B", "KB", "MB", "GB", "TB")
-    i = min(int(math.floor(math.log(b, 1024))), 4)
-    return f"{round(b / math.pow(1024, i), 2)} {n[i]}"
+    i = 0
+    val = float(b)
+    # Integer-safe unit walk (math.log() drifts: log(1024**2, 1024) can be
+    # 1.9999… and 1048575 B rounded up to the nonsense "1024.0 KB").
+    while i < 4 and round(val, 2) >= 1024:
+        val /= 1024
+        i += 1
+    return f"{round(val, 2)} {n[i]}"
 
 def fmt_time(s):
     s = int(max(0, s)); m, s = divmod(s, 60); h, m = divmod(m, 60)
@@ -389,6 +431,7 @@ _lock = threading.Lock()
 _last_edit = {}
 _pending = {}
 _timers = {}
+_gen = {}           # (chat_id, msg_id) -> monotonic generation counter
 _flood_until = {}   # key -> timestamp until which edits must wait out a FloodWait
 MIN_GAP = 2.5
 GROUP_MIN_GAP = 4.5  # Supergroups/channels (-100...) have stricter 20/min edit limits
@@ -399,8 +442,10 @@ def throttled_edit(client, chat_id, msg_id, text, markup=None, force=False):
     key = (chat_id, msg_id)
     min_gap = GROUP_MIN_GAP if int(chat_id or 0) < 0 else MIN_GAP
 
-    def _do():
+    def _do(expected_gen):
         with _lock:
+            if _gen.get(key, 0) != expected_gen:
+                return
             pending = _pending.pop(key, None)
             _timers.pop(key, None)
             if pending is None:
@@ -410,46 +455,36 @@ def throttled_edit(client, chat_id, msg_id, text, markup=None, force=False):
         try:
             client.edit_message_text(chat_id, msg_id, _text, reply_markup=_markup)
         except FloodWait as e:
-            # FloodWait on an edit used to cascade: the old code SLEPT here
-            # inside the timer thread while newer throttled_edit calls kept
-            # scheduling fresh timers — every one of them fired into the
-            # same flood (N consecutive "Waiting 5s … EditMessage" warnings,
-            # each stalling the shared session and every queued
-            # SendMultiMedia behind it). Instead: block THIS message's edits
-            # until the flood expires and re-queue the text — one clean edit
-            # after the flood, newest text wins.
             with _lock:
+                if _gen.get(key, 0) != expected_gen:
+                    return
                 _flood_until[key] = time.time() + e.value + 1
                 _pending[key] = (_text, _markup)
-                t = threading.Timer(e.value + 1, _do)
+                t = threading.Timer(e.value + 1, _do, args=(expected_gen,))
                 _timers[key] = t
                 t.start()
         except MessageNotModified:
             pass
         except Exception as e:
-            # Don't let a failed cosmetic edit vanish silently — ENTITY_BOUNDS /
-            # entity-parse errors used to surface here as bare "[edit] ..." prints.
             logger.warning(f"edit_message_text failed for ({chat_id}, {msg_id}): {type(e).__name__}: {e}")
 
     with _lock:
         now = time.time()
         gap = now - _last_edit.get(key, 0)
         flood_left = _flood_until.get(key, 0) - now
+        gen = _gen.get(key, 0) + 1
+        _gen[key] = gen
         _pending[key] = (text, markup)
         existing = _timers.get(key)
         if existing:
             existing.cancel()
         if force:
-            # Even forced transitions must leave a 1.5s breather in groups
-            # to prevent EditMessage FloodWaits.
             delay = 0.05 if gap >= 1.5 else (1.5 - gap)
         else:
             delay = 0.05 if gap >= min_gap else (min_gap - gap + 0.05)
         if flood_left > 0:
-            # A flood is active for this message — don't fire into it; the
-            # edit goes out right after Telegram stops rejecting it.
             delay = max(delay, flood_left + 0.05)
-        t = threading.Timer(delay, _do)
+        t = threading.Timer(delay, _do, args=(gen,))
         _timers[key] = t
         t.start()
 

@@ -91,7 +91,7 @@ def cmd_clean(client, message):
 @app.on_message(filters.command("cancel") & Authorized)
 @guarded
 def cmd_cancel(client, message):
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     with state.jobs_lock:
         ids = list(state.ACTIVE_JOBS.keys())
     if len(parts) < 2:
@@ -122,7 +122,7 @@ def cmd_cancel_all(client, message):
 SHELL_TIMEOUT_S = config.SHELL_TIMEOUT_S
 
 def _legacy_sh(client, message):
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     if len(parts) < 2:
         return message.reply_text(
             "⚠️ <code>/sh &lt;command&gt;</code> runs a one-off command.\n"

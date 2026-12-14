@@ -38,6 +38,31 @@ def _not_command(_, __, message: Message):
 NotCommand = filters.create(_not_command)
 
 
+# ── Authorization gate for EVERY inline-button tap ──────────────────────
+# Message handlers are all behind `Authorized`, but callback handlers were
+# not: in a group, any member who can SEE the bot's cards could tap
+# 🗑 Delete (Drive files), 🌐 Make public, ⚙️ settings, cookie/account
+# management, 🛑 Stop on someone else's job, and so on. This one handler runs
+# in group -1 (before every normal handler) and swallows taps from users who
+# aren't allowed, so no individual callback needs its own check. The /help
+# menu stays public, exactly like the /help command itself.
+@app.on_callback_query(group=-1)
+async def _callback_auth_gate(client, cq):
+    data = cq.data or ""
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", "ignore")
+    if data.startswith("help:"):
+        return
+    user = cq.from_user
+    if user and state.is_authorized(user.id):
+        return
+    try:
+        await cq.answer("🚫 You're not authorized to use this bot.", show_alert=True)
+    except Exception:
+        pass
+    cq.stop_propagation()
+
+
 def _host_of(url):
     try:
         h = urlparse(url).netloc.lower()
@@ -237,7 +262,9 @@ HELP = {
               "<code>/allow &lt;id&gt;</code> / <code>/ban &lt;id&gt;</code> — access control\n"
               "<code>/igtoken &lt;token&gt;</code> — replace the Instagram token (validated, "
               "message deleted) · <code>/igtoken refresh</code> · <code>/igtoken status</code>\n"
-              "<code>/seedrlogin [name]</code> — link a Seedr account via device code (saved to Drive)"),
+              "<code>/seedrlogin [name]</code> — link Seedr via device code (saved to Drive)\n"
+              "<code>/seedrlogin &lt;email&gt; &lt;pass&gt; [name]</code> — direct Seedr login (msg auto-deleted)\n"
+              "<code>/seedrlogin token &lt;tok&gt; [name]</code> — import a Seedr token"),
 }
 
 
@@ -258,7 +285,12 @@ def cmd_cookie(client, message):
     parts = (message.text or message.caption or "").split(maxsplit=1)
     doc_msg = message if message.document else (message.reply_to_message if (message.reply_to_message and message.reply_to_message.document) else None)
     if doc_msg:
-        name = parts[1].strip() if len(parts) > 1 else "global"
+        # Same sanitising cookie_path() applies to the FILE name — the stored
+        # pointer must match it, or the "active" profile never matches a real
+        # file. Capped at 32 chars: profile names ride in callback_data
+        # (Telegram's hard limit is 64 bytes) — a long name used to make the
+        # whole /cookie list keyboard invalid.
+        name = (re.sub(r"[^\w\-]", "_", parts[1].strip())[:32] if len(parts) > 1 else "global") or "global"
         path = state.cookie_path(name)
         client.download_media(doc_msg, file_name=path)
         ok, st = state.normalize_cookie_file(path)
@@ -471,7 +503,7 @@ def cmd_setname(client, message):
       /setname suffix  - @MyChannel
       /setname strip [rarbg], www.example.com
       /setname clear"""
-    parts = message.text.split(maxsplit=2)
+    parts = (message.text or message.caption or "").split(maxsplit=2)
     chat_id = message.chat.id
     if len(parts) < 2:
         tpl = state.get_name_template(chat_id)
@@ -579,6 +611,8 @@ def _tg_registered_accounts():
 @app.on_callback_query(filters.regex(r"^acctadd$"))
 @guarded
 def cb_acct_add(client, cq):
+    if not _is_admin(cq.from_user):
+        return cq.answer("🔒 Admin only — same as /drivelogin.", show_alert=True)
     state.set_awaiting_input(cq.message.chat.id, "drive_acct_name", None)
     safe_edit(cq, "✏️ Reply with a <b>name</b> for the new Drive account "
                   "(letters/digits/-/_, e.g. <code>work</code> or <code>backup2</code>). "
@@ -589,6 +623,8 @@ def cb_acct_add(client, cq):
 @app.on_callback_query(filters.regex(r"^acctdel:"))
 @guarded
 def cb_acct_del(client, cq):
+    if not _is_admin(cq.from_user):
+        return cq.answer("🔒 Admin only.", show_alert=True)
     name = cq.data.split(":", 1)[1]
     if name not in _tg_registered_accounts():
         return cq.answer(".env-defined accounts can't be removed here.", show_alert=True)
@@ -697,8 +733,8 @@ def handle_split_size_input(client, message):
 @guarded
 def cmd_access(client, message):
     if message.chat.type.name != "PRIVATE":
-        return message.reply_text("⚠️ `/allow` and `/ban` only work in a private chat with me.")
-    parts = message.text.split()
+        return message.reply_text("⚠️ <code>/allow</code> and <code>/ban</code> only work in a private chat with me.")
+    parts = (message.text or message.caption or "").split()
     if len(parts) != 2:
         return message.reply_text("Usage: <code>/allow &lt;user_id&gt;</code> or <code>/ban &lt;user_id&gt;</code>")
     if parts[0] == "/allow":
@@ -751,13 +787,16 @@ def cmd_mirror_leech(client, message):
     /igl <profile> — Instagram archive → Telegram"""
     from .utils import parse_payload, split_ytdlp_format, split_dash_args, split_size_arg
     cmd = message.command[0]
-    dest = "drive" if cmd in ("m", "zm", "y", "ytdl", "ym") else "telegram"
+    dest = "drive" if cmd in ("m", "zm", "y", "ytdl", "ym", "ytm") else "telegram"
     zip_output = cmd in ("zm", "zl")
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured on this bot (missing GCP credentials in <code>.env</code>).")
 
     raw = ""
-    parts = message.text.split(maxsplit=1)
+    # A file sent WITH the command as its caption has no .text at all (and
+    # `filters.command` matches captions) — this line used to crash with
+    # AttributeError for the most natural "upload + /l" gesture.
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     if len(parts) > 1 and parts[1].strip():
         raw = parts[1].strip()
     elif message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption):
@@ -791,7 +830,12 @@ def cmd_mirror_leech(client, message):
 
     if not links:
         reply = message.reply_to_message
-        reply_text = (reply.text or reply.caption) if reply else None
+        # `/l` typed as the CAPTION of an uploaded file → that file is the
+        # target (same as replying to it).
+        if not (reply and reply.media) and (message.document or message.video
+                                            or message.audio or message.photo):
+            reply = message
+        reply_text = (reply.text or reply.caption) if reply and reply is not message else None
         if reply and reply.media:
             # ANY of /torrent /m /l … replied to an uploaded .torrent FILE
             # (not a magnet/URL): download the .torrent itself and hand
@@ -932,13 +976,15 @@ def show_quality_picker(client, message, url, dest, zip_output, rename=None, fol
         except _cf.TimeoutError:
             fut.cancel()
             logger.warning(f"quality probe timed out after 45s for {url}")
+            _best_tok = state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))
+            state.QualityExtra.save(_best_tok, rename=rename, folder=folder)
             client.edit_message_text(
                 message.chat.id, status.id,
                 "⏱ Format check took too long (site slow or blocking me).\n"
                 "Tap below to download <b>best-available</b> directly, or retry:",
                 reply_markup=InlineKeyboardMarkup([[
                     InlineKeyboardButton("⚡ Best-available now",
-                                         callback_data=f"ytq:{state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))}:bv*+ba/b"),
+                                         callback_data=f"ytq:{_best_tok}:bv*+ba/b"),
                     InlineKeyboardButton("🔄 Retry check",
                                          callback_data=f"ytretry:{state.new_retry_token(url, dest, zip_output, rename, folder)}"),
                 ]]))
@@ -951,9 +997,11 @@ def show_quality_picker(client, message, url, dest, zip_output, rename=None, fol
         # button helps (and a bot restart picks up a newer yt-dlp).
         logger.warning(f"quality probe failed for {url}: {e}")
         from pyrogram.types import InlineKeyboardMarkup as _IKM, InlineKeyboardButton as _IKB
+        _best_tok = state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))
+        state.QualityExtra.save(_best_tok, rename=rename, folder=folder)
         kb = _IKM([[
             _IKB("⚡ Best-available now",
-                 callback_data=f"ytq:{state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))}:bv*+ba/b"),
+                 callback_data=f"ytq:{_best_tok}:bv*+ba/b"),
             _IKB("🔄 Retry",
                  callback_data=f"ytretry:{state.new_retry_token(url, dest, zip_output, rename, folder)}"),
         ]])
@@ -989,13 +1037,25 @@ def show_quality_picker(client, message, url, dest, zip_output, rename=None, fol
                       rename=rename, folder=folder)
 
 
-def _do_picker(client, message, status_id, url, dest, zip_output, rename, folder, title, options):
+def _do_picker(client, message, status_id, url, dest, zip_output, rename, folder, title, options,
+               token=None):
     """WZML-X-style menu: one button per real format. Video-only formats
     auto-merge best audio on pick. The menu message STAYS after selection
-    (user preference — the fresh job status message appears separately)."""
-    token = state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))
-    state.QualityExtra.save(token, rename=rename, folder=folder)
-    state.PickerFormats.save(token, title, options)
+    (user preference — the fresh job status message appears separately).
+
+    token — when re-rendering an EXISTING menu (💬 subtitles toggle, back),
+    pass its token: the session, its |rename / #folder tags and its original
+    reply anchor are kept. Without it every re-render minted a brand-new
+    session from the BOT'S OWN picker message — dropping rename/folder and
+    pointing autoclean + file anchoring at the wrong message."""
+    if token is None:
+        token = state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))
+        state.QualityExtra.save(token, rename=rename, folder=folder)
+        state.PickerFormats.save(token, title, options)
+    else:
+        sess = state.get_quality_session(token)
+        if sess:
+            sess["ts"] = time.time()   # keep the menu alive while it's in use
     rows = []
 
     def add_btn(label, data):
@@ -1062,7 +1122,7 @@ def cb_toggle_subs(client, cq):
     title, options = state.PickerFormats.load(token)
     if options:
         _do_picker(client, cq.message, cq.message.id, session["url"], session["dest"],
-                   session["zip_output"], None, None, title, options)
+                   session["zip_output"], None, None, title, options, token=token)
 
 
 @app.on_callback_query(filters.regex(r"^ytback:"))
@@ -1075,7 +1135,7 @@ def cb_format_back(client, cq):
             status = cq.message
             title, options = state.PickerFormats.load(token)
             _do_picker(client, status, status.id, session["url"], session["dest"],
-                       session["zip_output"], None, None, title, options)
+                       session["zip_output"], None, None, title, options, token=token)
             return cq.answer()
         except Exception:
             pass
@@ -1682,8 +1742,12 @@ def run_batch_leech_job(client, chat_id, msg_id, urls, task_id, reply_to, dest,
                 throttled_edit(client, chat_id, msg_id,
                                f"{prefix_fn()}\n⚠️ One link failed: <code>{esc(str(e)[:120])}</code>",
                                force=True)
-        summary = (f"✅ Batch complete — {total - batch['failed']}/{total} links → "
-                   f"{config.DEST_LABEL[dest]}")
+        if state.is_cancelled(task_id):
+            summary = (f"🛑 Batch cancelled — {max(0, batch['i'] - 1 - batch['failed'])}/{total} "
+                       f"links finished before the stop")
+        else:
+            summary = (f"✅ Batch complete — {total - batch['failed']}/{total} links → "
+                       f"{config.DEST_LABEL[dest]}")
         if batch["failed"]:
             summary += f"\n⚠️ {batch['failed']} failed"
         summary += f"\n⏱ {fmt_time(int(time.time() - t_start))}"
@@ -2013,9 +2077,23 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
         # finished task's URL in RAM forever on this long-running process
         state.drop_url_by_task(task_id)
         if cleanup:
-            # batch jobs keep the shared task_dir until the WHOLE batch ends
-            # (run_batch_leech_job's own finally does the cleanup)
             shutil.rmtree(task_dir, ignore_errors=True)
+        else:
+            # Batch mode shares ONE task_dir across links. Nothing deletes a
+            # file after a plain (non-playlist) upload, so every finished
+            # link used to stay on disk until the whole batch ended — a
+            # 10×1 GB batch needed 10 GB — and aria2c's "first file in the
+            # dir" pick could hand link #2 the file of link #1. Links run
+            # strictly one after another, so wiping the dir's CONTENTS here
+            # (the dir itself stays for the next link) is safe.
+            try:
+                for _e in os.scandir(task_dir):
+                    if _e.is_dir(follow_symlinks=False):
+                        shutil.rmtree(_e.path, ignore_errors=True)
+                    else:
+                        os.remove(_e.path)
+            except OSError:
+                pass
 
 
 # ── Auto-leech: any message containing a link, no command required ─────
@@ -2066,7 +2144,7 @@ def auto_leech(client, message):
     # The old order grabbed the URL from raw text before stripping
     # "| rename" / "-f <selector>", so "https://x/v|Name" captured "|Name"
     # inside the URL and 404'd. Same order as cmd_mirror_leech.
-    from .utils import parse_payload, split_ytdlp_format, split_size_arg
+    from .utils import parse_payload, split_ytdlp_format, split_size_arg, trim_url_tail
     text, ytdlp_format = split_ytdlp_format(text)
     text, _sb = split_size_arg(text)
     if _sb:
@@ -2087,7 +2165,7 @@ def auto_leech(client, message):
     magnet = config.MAGNET_RE.search(text)
     if magnet:
         logger.info(f"chat {message.chat.id} auto-leech: magnet link")
-        return dispatch_link(client, message, magnet.group(0).rstrip(").,]>\"'"),
+        return dispatch_link(client, message, trim_url_tail(magnet.group(0)),
                              "telegram", rename=rename, folder=folder)
 
     url = _links[0] if _links else None
@@ -2095,7 +2173,7 @@ def auto_leech(client, message):
         m = URL_RE.search(text)
         if not m:
             return
-        url = m.group(0).rstrip(").,]>\"'")
+        url = trim_url_tail(m.group(0))
     logger.info(f"chat {message.chat.id} auto-leech: {url}")
 
     # Media pages get the quality picker exactly like /l (never a silent

@@ -118,7 +118,14 @@ def _client_for(name):
         if is_saved_account(name):
             save_account(name, new_tok)
 
-    return Seedr(token=tok, on_token_refresh=_on_refresh)
+    c = Seedr(token=tok, on_token_refresh=_on_refresh)
+    # If the token lacks an access_token or it became invalid/empty, refresh now
+    if not tok.access_token:
+        try:
+            c.refresh_token()
+        except Exception as e:
+            logger.warning(f"seedr: initial token refresh for '{name}' failed: {e}")
+    return c
 
 
 # ── Device-code login (one-time per account) ──────────────────────────────
@@ -141,9 +148,43 @@ def start_device_login():
 
 def finish_device_login(device_code, name):
     Seedr, _ = _import_seedrcc()
-    client = Seedr.from_device_code(device_code)
-    saved = save_account(name, client.token)
-    return saved
+    with Seedr.from_device_code(device_code) as client:
+        if not getattr(client.token, "access_token", None):
+            try:
+                client.refresh_token()
+            except Exception:
+                pass
+        if not getattr(client.token, "access_token", None):
+            raise RuntimeError(
+                "Seedr returned an empty access_token. "
+                "Try /seedrlogin <email> <password> [name] instead."
+            )
+        client.list_contents()
+        return save_account(name, client.token)
+
+
+def password_login(username, password, name):
+    Seedr, _ = _import_seedrcc()
+    with Seedr.from_password(username, password) as client:
+        if not getattr(client.token, "access_token", None):
+            raise RuntimeError("Seedr login succeeded but returned an empty access_token.")
+        client.list_contents()
+        return save_account(name, client.token)
+
+
+def token_login(token_str, name):
+    Seedr, Token = _import_seedrcc()
+    raw = (token_str or "").strip()
+    if raw.startswith("{"):
+        tok = Token.from_json(raw)
+    else:
+        try:
+            tok = Token.from_base64(raw)
+        except Exception:
+            tok = Token(access_token=raw)
+    with Seedr(token=tok) as client:
+        client.list_contents()
+        return save_account(name, client.token)
 
 
 # ── Account inspection & file management ──────────────────────────────────
@@ -159,8 +200,8 @@ def _as_dict(obj):
 
 def list_contents(name, folder_id=None):
     """Returns {space_used, space_max, folders, files, transfers} for one account."""
-    c = _client_for(name)
-    res = _as_dict(c.list_contents(folder_id) if folder_id else c.list_contents())
+    with _client_for(name) as c:
+        res = _as_dict(c.list_contents(folder_id) if folder_id else c.list_contents())
     return {
         "space_used": int(res.get("space_used") or 0),
         "space_max": int(res.get("space_max") or 0),
@@ -171,28 +212,28 @@ def list_contents(name, folder_id=None):
 
 
 def fetch_file_url(name, file_id):
-    c = _client_for(name)
-    res = _as_dict(c.fetch_file(str(file_id)))
+    with _client_for(name) as c:
+        res = _as_dict(c.fetch_file(str(file_id)))
     return res.get("url"), res.get("name") or f"file_{file_id}"
 
 
 def fetch_folder_archive_url(name, folder_id):
-    c = _client_for(name)
-    res = _as_dict(c.create_archive(str(folder_id)))
+    with _client_for(name) as c:
+        res = _as_dict(c.create_archive(str(folder_id)))
     return res.get("archive_url") or res.get("url")
 
 
 def delete_item(name, kind, item_id):
-    c = _client_for(name)
-    item_id = str(item_id)
-    if kind == "file":
-        c.delete_file(item_id)
-    elif kind == "folder":
-        c.delete_folder(item_id)
-    elif kind == "torrent":
-        c.delete_torrent(item_id)
-    else:
-        raise ValueError(f"Unknown Seedr item kind: {kind}")
+    with _client_for(name) as c:
+        item_id = str(item_id)
+        if kind == "file":
+            c.delete_file(item_id)
+        elif kind == "folder":
+            c.delete_folder(item_id)
+        elif kind == "torrent":
+            c.delete_torrent(item_id)
+        else:
+            raise ValueError(f"Unknown Seedr item kind: {kind}")
     return True
 
 
@@ -222,98 +263,99 @@ def download_via_seedr(client, chat_id, msg_id, url, task_id, task_dir,
     if not acct:
         raise RuntimeError("No working Seedr accounts available — run /seedrlogin first.")
 
-    c = _client_for(acct)
-    before = list_contents(acct)
-    before_folders = {str(f.get("id")) for f in before["folders"]}
-    before_files = {str(f.get("folder_file_id") or f.get("id")) for f in before["files"]}
+    with _client_for(acct) as c:
+        before = list_contents(acct)
+        before_folders = {str(f.get("id")) for f in before["folders"]}
+        before_files = {str(f.get("folder_file_id") or f.get("id")) for f in before["files"]}
 
-    progress_edit_fn(
-        f"🌱 <b>Seedr [{esc(acct)}]</b> — submitting torrent…\n"
-        f"💾 Free: <code>{fmtsz(free_b)}</code>",
-        force=True,
-    )
-    add_res = _as_dict(c.add_torrent(magnet_link=url) if url.startswith("magnet:") else c.add_torrent(torrent_file=url))
-    if add_res.get("error"):
-        raise RuntimeError(f"Seedr rejected torrent: {add_res.get('error')}")
-    tid = str(add_res.get("user_torrent_id") or add_res.get("id") or "")
+        progress_edit_fn(
+            f"🌱 <b>Seedr [{esc(acct)}]</b> — submitting torrent…\n"
+            f"💾 Free: <code>{fmtsz(free_b)}</code>",
+            force=True,
+        )
+        _u = url.strip()
+        add_res = _as_dict(c.add_torrent(magnet_link=_u) if _u.startswith("magnet:") else c.add_torrent(torrent_file=_u))
+        if add_res.get("error"):
+            raise RuntimeError(f"Seedr rejected torrent: {add_res.get('error')}")
+        tid = str(add_res.get("user_torrent_id") or add_res.get("id") or "")
 
-    created_folder_id = None
-    created_file_ids = []
-    try:
-        # 1) Poll Seedr cloud transfer until finished
-        deadline = time.time() + 1800
-        while time.time() < deadline:
-            if state.is_cancelled(task_id):
-                if tid:
-                    try:
-                        c.delete_torrent(tid)
-                    except Exception:
-                        pass
-                raise state.CancelledError("cancelled by user")
-            cur = list_contents(acct)
-            active = [t for t in cur["transfers"] if not tid or str(t.get("id")) == tid]
-            if active:
-                t = active[0]
-                pct = float(t.get("progress") or 0)
-                tname = t.get("name") or "torrent"
-                tsize = int(t.get("size") or 0)
-                progress_edit_fn(
-                    f"🌱 <b>Seedr [{esc(acct)}]</b> — cloud fetching…\n"
-                    f"📄 <code>{esc(str(tname)[:80])}</code>\n"
-                    f"{bar(pct, 100)}\n"
-                    f"📦 <code>{fmtsz(tsize)}</code>" if tsize else
-                    f"🌱 <b>Seedr [{esc(acct)}]</b> — cloud fetching…\n{bar(pct, 100)}",
+        created_folder_id = None
+        created_file_ids = []
+        try:
+            # 1) Poll Seedr cloud transfer until finished
+            deadline = time.time() + 1800
+            while time.time() < deadline:
+                if state.is_cancelled(task_id):
+                    if tid:
+                        try:
+                            c.delete_torrent(tid)
+                        except Exception:
+                            pass
+                    raise state.CancelledError("cancelled by user")
+                cur = list_contents(acct)
+                active = [t for t in cur["transfers"] if not tid or str(t.get("id")) == tid]
+                if active:
+                    t = active[0]
+                    pct = float(t.get("progress") or 0)
+                    tname = t.get("name") or "torrent"
+                    tsize = int(t.get("size") or 0)
+                    progress_edit_fn(
+                        f"🌱 <b>Seedr [{esc(acct)}]</b> — cloud fetching…\n"
+                        f"📄 <code>{esc(str(tname)[:80])}</code>\n"
+                        f"{bar(pct, 100)}\n"
+                        f"📦 <code>{fmtsz(tsize)}</code>" if tsize else
+                        f"🌱 <b>Seedr [{esc(acct)}]</b> — cloud fetching…\n{bar(pct, 100)}",
+                    )
+                    time.sleep(4)
+                    continue
+
+                # Transfer finished — locate new folder or root files
+                new_folders = [f for f in cur["folders"] if str(f.get("id")) not in before_folders]
+                new_files = [f for f in cur["files"] if str(f.get("folder_file_id") or f.get("id")) not in before_files]
+                if new_folders or new_files:
+                    if new_folders:
+                        created_folder_id = str(new_folders[0].get("id"))
+                    created_file_ids = [str(f.get("folder_file_id") or f.get("id")) for f in new_files]
+                    break
+                time.sleep(3)
+            else:
+                raise RuntimeError("Seedr cloud transfer timed out (30m)")
+
+            # 2) Recursively collect all direct file IDs to download via HTTPS
+            to_download = []
+            if created_folder_id:
+                stack = [created_folder_id]
+                while stack:
+                    fid = stack.pop()
+                    sub = list_contents(acct, folder_id=fid)
+                    for sf in sub["folders"]:
+                        stack.append(str(sf.get("id")))
+                    for f in sub["files"]:
+                        to_download.append(str(f.get("folder_file_id") or f.get("id")))
+            to_download.extend(created_file_ids)
+            if not to_download:
+                raise RuntimeError("Seedr finished but produced no downloadable files")
+
+            # 3) Download each file over standard HTTPS (port 443)
+            for idx, file_id in enumerate(to_download, 1):
+                if state.is_cancelled(task_id):
+                    raise state.CancelledError("cancelled by user")
+                dl_url, fname = fetch_file_url(acct, file_id)
+                if not dl_url:
+                    continue
+                engine.download_direct(
+                    dl_url, chat_id, msg_id, task_id, client, task_dir,
+                    label=f"🌱 Seedr [{acct}] ({idx}/{len(to_download)}) — {fname}",
                 )
-                time.sleep(4)
-                continue
-
-            # Transfer finished — locate new folder or root files
-            new_folders = [f for f in cur["folders"] if str(f.get("id")) not in before_folders]
-            new_files = [f for f in cur["files"] if str(f.get("folder_file_id") or f.get("id")) not in before_files]
-            if new_folders or new_files:
-                if new_folders:
-                    created_folder_id = str(new_folders[0].get("id"))
-                created_file_ids = [str(f.get("folder_file_id") or f.get("id")) for f in new_files]
-                break
-            time.sleep(3)
-        else:
-            raise RuntimeError("Seedr cloud transfer timed out (30m)")
-
-        # 2) Recursively collect all direct file IDs to download via HTTPS
-        to_download = []
-        if created_folder_id:
-            stack = [created_folder_id]
-            while stack:
-                fid = stack.pop()
-                sub = list_contents(acct, folder_id=fid)
-                for sf in sub["folders"]:
-                    stack.append(str(sf.get("id")))
-                for f in sub["files"]:
-                    to_download.append(str(f.get("folder_file_id") or f.get("id")))
-        to_download.extend(created_file_ids)
-        if not to_download:
-            raise RuntimeError("Seedr finished but produced no downloadable files")
-
-        # 3) Download each file over standard HTTPS (port 443)
-        for idx, file_id in enumerate(to_download, 1):
-            if state.is_cancelled(task_id):
-                raise state.CancelledError("cancelled by user")
-            dl_url, fname = fetch_file_url(acct, file_id)
-            if not dl_url:
-                continue
-            engine.download_direct(
-                dl_url, chat_id, msg_id, task_id, client, task_dir,
-                label=f"🌱 Seedr [{acct}] ({idx}/{len(to_download)}) — {fname}",
-            )
-    finally:
-        # Clean up Seedr cloud space immediately so the 2 GB quota stays free
-        if created_folder_id:
-            try:
-                c.delete_folder(created_folder_id)
-            except Exception as e:
-                logger.warning(f"seedr: cleanup folder {created_folder_id} failed: {e}")
-        for fid in created_file_ids:
-            try:
-                c.delete_file(fid)
-            except Exception:
-                pass
+        finally:
+            # Clean up Seedr cloud space immediately so the 2 GB quota stays free
+            if created_folder_id:
+                try:
+                    c.delete_folder(created_folder_id)
+                except Exception as e:
+                    logger.warning(f"seedr: cleanup folder {created_folder_id} failed: {e}")
+            for fid in created_file_ids:
+                try:
+                    c.delete_file(fid)
+                except Exception:
+                    pass

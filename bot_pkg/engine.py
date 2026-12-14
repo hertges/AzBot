@@ -732,6 +732,7 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
         logger.info(f"[{task_id}] direct download (aria2c) — server name: {fname!r}")
     else:
         logger.info(f"[{task_id}] direct download starting (aria2c) — {url}")
+    _before = set(os.listdir(dest_dir))   # to tell THIS download's file from older ones
     args = [
         "aria2c", "-x", "16", "-s", "16", "-k", "1M",
         "--summary-interval=1", "--content-disposition=true",
@@ -781,10 +782,19 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
     if proc.returncode != 0:
         raise DownloadError(f"aria2c exited with code {proc.returncode} — the link may be dead or blocked")
 
+    # Pick THIS download's file. dest_dir is shared across the links of a
+    # batch, and os.listdir() order is arbitrary — `files[0]` could be an
+    # earlier link's file (wrong content uploaded for link #2).
     files = [f for f in os.listdir(dest_dir) if not f.endswith(".aria2")]
-    if not files:
+    if fname and fname in files:
+        pick = fname
+    else:
+        fresh = [f for f in files if f not in _before] or files
+        pick = max(fresh, key=lambda f: os.path.getmtime(os.path.join(dest_dir, f)),
+                   default=None)
+    if not pick:
         raise DownloadError("Download reported success but no file was found")
-    fpath = os.path.join(dest_dir, files[0])
+    fpath = os.path.join(dest_dir, pick)
     logger.info(f"[{task_id}] direct download done — {fpath} ({fmtsz(os.path.getsize(fpath))})")
     return fpath
 

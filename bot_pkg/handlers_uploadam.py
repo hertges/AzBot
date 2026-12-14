@@ -40,7 +40,7 @@ from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 from . import config, state, log, drive
 from .core import app
 from .keyring import Keyring
-from .utils import esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit, cancel_kb
+from .utils import esc, fmtsz, guarded, new_task_id, safe_edit, throttled_edit, cancel_kb, trim_url_tail
 
 logger = log.get(__name__)
 
@@ -404,7 +404,7 @@ def cmd_ua(client, message):
             "then add <code>UA_TOKENS=ua_live_…</code> to .env "
             "(comma-separated for several accounts).")
 
-    parts = message.text.split(maxsplit=1)
+    parts = (message.text or message.caption or "").split(maxsplit=1)
     url = parts[1].strip() if len(parts) > 1 else ""
     if url.lower().startswith(("del ", "rm ", "delete ")):
         uid = url.split(maxsplit=1)[1].strip()
@@ -419,7 +419,7 @@ def cmd_ua(client, message):
             # it on failure). Without this the file could never get there.
             return _bridge_via_drive(client, message, reply)
         found = config.URL_RE.search(reply.text or reply.caption or "")
-        url = found.group(0).rstrip(").,]>\"'") if found else ""
+        url = trim_url_tail(found.group(0)) if found else ""
     if not url.startswith(("http://", "https://")):
         return message.reply_text(
             "🔗 <code>/ua &lt;direct file URL&gt;</code> — upload.am fetches the URL "

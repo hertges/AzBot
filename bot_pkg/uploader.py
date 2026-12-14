@@ -224,6 +224,8 @@ def _send_one(client, chat_id, fpath, msg_id, caption=None, reply_to=None, task_
 
     for attempt in range(3):
         try:
+            if task_id and state.is_cancelled(task_id):
+                raise CancelledError("upload cancelled by user")
             if kind and attempt == 0:
                 # fast path first; ANY problem -> stock path below
                 try:
@@ -300,6 +302,16 @@ def _send_one(client, chat_id, fpath, msg_id, caption=None, reply_to=None, task_
             logger.warning(f"FloodWait {e.value}s while sending {fpath}")
             time.sleep(e.value + 1)
         except Exception as e:
+            # Pyrogram's save_file() logs-and-swallows whatever our progress
+            # callback raises (only StopTransmission is re-raised), so a Stop
+            # press arrives HERE as an unrelated TypeError/AttributeError from
+            # a half-built request. Cancelled? Then it IS a cancel — don't
+            # retry the upload two more times and report a failure.
+            if task_id and state.is_cancelled(task_id):
+                for t in auto_thumbs:
+                    _cleanup(t)
+                logger.info(f"[{task_id}] upload cancelled by user")
+                raise CancelledError("upload cancelled by user")
             name = type(e).__name__
             # PHOTO_INVALID_DIMENSIONS (and friends) mean Telegram refuses
             # this image as a photo — usually extreme dimensions or an odd
@@ -433,7 +445,12 @@ def _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id,
             pass
         return out
 
-    n_parts = -(-os.path.getsize(fpath) // config.TG_MAX_FILE_BYTES)   # ceil
+    # Parts are sized from the EFFECTIVE limit (chat split size / `-s` flag,
+    # capped at Telegram's hard max) — this used the hard max unconditionally,
+    # so a 1.2 GB video with split-size 500 MB went out as ONE 1.2 GB part.
+    # Stream-copy segments of equal DURATION vary in bytes with the bitrate,
+    # so aim for 95 % of the limit to keep every part under it.
+    n_parts = max(1, -(-os.path.getsize(fpath) // int(max_bytes * 0.95)))   # ceil
     seg_len = duration / n_parts
     base = os.path.splitext(fpath)[0]
     ext = os.path.splitext(fpath)[1] or ".mp4"
@@ -453,9 +470,14 @@ def _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id,
         # NOTE: Removed "-movflags +faststart" here! On a ~1GB segment, +faststart
         # does a second pass and buffers the large MP4 moov atom in RAM,
         # spiking memory past 512MB.
+        # mp4/mov/m4v can't carry arbitrary data/attachment streams (GoPro
+        # gpmd, iPhone mebx…) — `-map 0` made ffmpeg fail those segments
+        # outright. Keep every video+audio stream there; mkv/webm hold all.
+        _map = (["-map", "0"] if ext.lower() in (".mkv", ".webm")
+                else ["-map", "0:v", "-map", "0:a?"])
         args = ["ffmpeg", "-y", "-loglevel", "error", "-threads", "1",
-                "-ss", f"{start:.3f}", "-i", fpath, "-t", f"{seg_len:.3f}",
-                "-map", "0", "-c", "copy", part]
+                "-ss", f"{start:.3f}", "-i", fpath, "-t", f"{seg_len:.3f}"
+                ] + _map + ["-c", "copy", part]
         r = sp.run(args, capture_output=True, text=True, timeout=1800)
         if r.returncode != 0 or not os.path.exists(part) or os.path.getsize(part) == 0:
             err = (r.stderr[-200:] if r.stderr else "empty output").strip()
@@ -469,7 +491,16 @@ def _split_upload_video(client, chat_id, fpath, msg_id, reply_to, task_id,
     if not results:
         raise RuntimeError(f"video split failed ({total} segments): " + "; ".join(seg_errors[:3]))
     if seg_errors:
+        # Some parts DID go out, others couldn't be cut. Reporting success
+        # here (and deleting the source) silently lost footage — surface it.
         logger.warning(f"video split partial ({len(results)}/{total} sent): " + "; ".join(seg_errors[:3]))
+        try:
+            os.remove(fpath)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"video split incomplete — only {len(results)}/{total} parts were sent "
+            f"({'; '.join(seg_errors[:2])})")
     try:
         os.remove(fpath)
     except OSError:
