@@ -54,6 +54,7 @@ from . import state, log
 
 log.setup()
 logger = log.get(__name__)
+START_TIME = time.time()
 
 def _acquire_single_instance_lock():
     """Refuses to start if another instance of this bot is already running

@@ -2,7 +2,7 @@ import contextlib, os, time, re, subprocess, shutil, requests, mimetypes
 
 from yt_dlp import YoutubeDL
 
-from . import config, state, log
+from . import config, state, log, ui
 from .utils import fmtsz, fmt_time, smooth_speed, throttled_edit, cancel_kb, progress_line, esc
 
 logger = log.get(__name__)
@@ -390,18 +390,16 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
             prefix = progress_prefix_fn() if progress_prefix_fn else ""
             if prefix:
                 prefix += "\n"
-            head = (f"📄 <code>{esc(fname)}</code>\n" if fname else "")
-            # playlist position: playlist_index is 1-based for entries, and
-            # "playlist" in info_dict is the playlist TITLE (a str) — using
-            # it for math is what crashed with "can only concatenate str
-            # (not 'int') to str"
             info_d = d.get("info_dict") or {}
             pl_idx = info_d.get("playlist_index")
             n = info_d.get("n_entries")
-            pos = f"#{pl_idx} of {n if n else '?'}  " if pl_idx else ""
-            text = (
-                f"{prefix}⬇️ <b>Downloading</b>\n{head}{pos}{progress_line('⬇️', done, total)}\n"
-                f"⚡ {speed}" + (f"  •  ETA {fmt_time(eta)}" if eta else "")
+            pos_line = f"Playlist item <code>#{pl_idx}</code> / <code>{n if n else '?'}</code>" if pl_idx else None
+            text = ui.transfer_card(
+                "⬇️", "Downloading", fname, done, total,
+                speed=speed,
+                eta=fmt_time(eta) if eta else None,
+                extra_line=pos_line,
+                prefix=prefix.rstrip("\n") if prefix else None,
             )
             throttled_edit(client, chat_id, msg_id, text, markup=cancel_kb(task_id))
         elif d["status"] == "finished":
@@ -738,13 +736,13 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
                     samples.append((done_b, now))
                     if len(samples) > 6:
                         samples.pop(0)
-                    head = f"📄 <code>{esc(fname)}</code>\n" if fname else ""
-                    lbl = f"{label}\n" if label else ""
                     prefix = progress_prefix_fn() if progress_prefix_fn else ""
-                    if prefix:
-                        prefix += "\n"
-                    text = (f"{prefix}⬇️ <b>Downloading</b>\n{lbl}{head}"
-                            f"{progress_line('⬇️', done_b, total_b)}\n⚡ {smooth_speed(samples)}")
+                    text = ui.transfer_card(
+                        "⬇️", "Downloading", fname, done_b, total_b,
+                        speed=smooth_speed(samples),
+                        extra_line=esc(label) if label else None,
+                        prefix=prefix or None,
+                    )
                     throttled_edit(client, chat_id, msg_id, text, markup=cancel_kb(task_id))
 
         if not os.path.exists(fpath) or os.path.getsize(fpath) == 0:
@@ -789,13 +787,13 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
                 done_b, total_b = _parse_aria2_size(done), _parse_aria2_size(total)
             except ValueError:
                 continue
-            head = (f"📄 <code>{esc(fname)}</code>\n" if fname else "")
-            lbl = (f"{label}\n" if label else "")
             prefix = progress_prefix_fn() if progress_prefix_fn else ""
-            if prefix:
-                prefix += "\n"
-            text = (f"{prefix}⬇️ <b>Downloading</b>\n{lbl}{head}"
-                    f"{progress_line('⬇️', done_b, total_b)}\n⚡ {spd}/s")
+            text = ui.transfer_card(
+                "⬇️", "Downloading", fname, done_b, total_b,
+                speed=f"{spd}/s",
+                extra_line=esc(label) if label else None,
+                prefix=prefix or None,
+            )
             throttled_edit(client, chat_id, msg_id, text, markup=cancel_kb(task_id))
     except (AttributeError, ValueError):
         pass

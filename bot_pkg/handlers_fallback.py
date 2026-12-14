@@ -17,7 +17,7 @@ KNOWN_COMMANDS = [
     "px", "pxlist", "ua", "ualist",
     "cookie", "settings", "setname", "drive", "drivesearch", "drivelist",
     "driveaccounts", "drivelogin", "addaccount",
-    "stats", "clean", "cancel", "cancelall", "ca", "sh", "shell", "shc", "shexit", "shq",
+    "stats", "status", "clean", "cancel", "cancelall", "ca", "sh", "shell", "shc", "shexit", "shq",
     "igtoken", "tokenup", "tokenpaste", "rclone", "gdlconf", "gdmlinks",
     "allow", "ban",
 ]

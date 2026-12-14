@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 from pyrogram import filters, enums
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 
-from . import config, state, engine, uploader, drive, log
+from . import config, state, engine, uploader, drive, log, ui
 from .core import app
 from .utils import (new_task_id, throttled_edit, fmtsz, fix_unknown_ext, cancel_kb, bar,
                     smooth_speed, autoclean_if_enabled, guarded, safe_edit, safe_answer, esc, fmt_time,
@@ -106,36 +106,61 @@ def cmd_help(client, message):
     render_help(message.chat.id, reply_to=reply_to, is_admin=_is_admin(message.from_user))
 
 
+@app.on_callback_query(filters.regex(r"^uiclose$"))
+@guarded
+def cb_ui_close(client, cq):
+    safe_answer(cq)
+    try:
+        cq.message.delete()
+    except Exception:
+        pass
+
+
 def render_help(chat_id, msg_id=None, reply_to=None, is_admin=None):
-    # The 🔧 Admin panel is only worth a slot for the admin — for everybody
-    # else it was a section of commands they'd only ever get "🔒 admin-only"
-    # for. is_admin=None (a call site without a user context) keeps it.
     show_admin = is_admin is not False
-    kb = InlineKeyboardMarkup([
+    ckind, ctarget = state.get_cloud_target(chat_id)
+    cloud_lbl = f"rclone:{ctarget}" if ckind == "rclone" else (ctarget or "not set")
+    ck_path = state.resolve_cookie_path(chat_id)
+    ck_lbl = os.path.basename(ck_path) if ck_path else "off"
+    tmode = state.get_torrent_mode(chat_id).upper()
+    with state.jobs_lock:
+        n_jobs = len(state.ACTIVE_JOBS)
+
+    status_rows = [
+        ("☁️ <b>Cloud</b>", f"<code>{esc(cloud_lbl)}</code>"),
+        ("🍪 <b>Cookies</b>", f"<code>{esc(ck_lbl)}</code>"),
+        ("🧲 <b>Torrent</b>", f"<code>{esc(tmode)}</code>"),
+        ("⚙️ <b>Active</b>", f"<code>{n_jobs}</code> job(s)"),
+    ]
+    text = (
+        ui.card("⚡ AzLeechBot — Command Center", status_rows, quote_rows=True)
+        + "\n\n<b>Quick Commands</b>\n"
+        "├ <b>Auto-Leech:</b> Paste any link or magnet directly\n"
+        "├ <code>/l</code> · <code>/m</code> — Leech to Telegram / Mirror to Cloud\n"
+        "├ <code>/zl</code> · <code>/zm</code> — Zip first, then deliver\n"
+        "└ <b>Power Syntax:</b> <code>/m &lt;url&gt; | Name #Folder -s 500m</code>"
+    )
+    rows = [
         [InlineKeyboardButton("⬇️ Downloads", callback_data="help:dl"),
          InlineKeyboardButton("🗃 Zip & Unpack", callback_data="help:zip")],
         [InlineKeyboardButton("📷 Instagram", callback_data="help:ig"),
-         InlineKeyboardButton("🍪 Cookies", callback_data="help:cookies")],
-        [InlineKeyboardButton("🗂 Files & Settings", callback_data="help:files"),
-         InlineKeyboardButton("ℹ️ Tips & Features", callback_data="help:misc")],
-        [InlineKeyboardButton("👑 My account", callback_data="help:account")] if not show_admin else
-        [InlineKeyboardButton("👑 My account", callback_data="help:account"),
-         InlineKeyboardButton("🔧 Admin", callback_data="help:admin")],
-        [InlineKeyboardButton("⚙️ Open Settings", callback_data="settingsback"),
-         InlineKeyboardButton("☁️ Open Drive", callback_data="drvrefresh")],
-    ])
-    text = (
-        "⚡ <b>AzLeechBot — MTProto Media &amp; Cloud Manager</b>\n\n"
-        "• <b>Auto-Leech:</b> Paste any link (YouTube, Instagram, TikTok, X, Reddit, Magnet, Direct File) "
-        "and I'll send the file right back here (up to <b>2 GB</b> per part).\n"
-        "• <code>/l &lt;link&gt;</code> — Leech to <b>📱 Telegram</b>\n"
-        "• <code>/m &lt;link&gt;</code> — Mirror to <b>☁️ Google Drive</b>\n"
-        "• <code>/zl</code> · <code>/zm</code> — Zip everything into one archive first\n\n"
-        "💡 <b>Power Grammar:</b>\n"
-        "<code>/m https://site/video | MyName.mp4 #Movies</code>\n"
-        "<i>(Renames the file and uploads into the <code>Movies</code> Drive folder!)</i>\n\n"
-        "👇 <b>Choose a category or quick action below:</b>"
-    )
+         InlineKeyboardButton("🍪 Cookies", callback_data="ckopen")],
+        [InlineKeyboardButton("🗂 Cloud & Hosts", callback_data="help:files"),
+         InlineKeyboardButton("ℹ️ Tips & Grammar", callback_data="help:misc")],
+        [InlineKeyboardButton("⚙️ Settings", callback_data="settingsback"),
+         InlineKeyboardButton("☁️ Drive", callback_data="drvrefresh")],
+        [InlineKeyboardButton("🌱 Seedr", callback_data="sdaccts"),
+         InlineKeyboardButton("📊 Live Stats", callback_data="stats:refresh")],
+    ]
+    if show_admin:
+        rows.append([
+            InlineKeyboardButton("👑 Account", callback_data="help:account"),
+            InlineKeyboardButton("🔧 Admin", callback_data="help:admin"),
+        ])
+    else:
+        rows.append([InlineKeyboardButton("👑 Account", callback_data="help:account")])
+    rows.append([ui.close_btn()])
+    kb = InlineKeyboardMarkup(rows)
     if msg_id:
         safe_edit(app, chat_id, msg_id, text, reply_markup=kb)
     else:
@@ -279,7 +304,10 @@ def cb_help(client, cq):
     cq.answer()
     if section == "back":
         return render_help(cq.message.chat.id, cq.message.id)
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="help:back")]])
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("⬅️ Home", callback_data="help:back"),
+        ui.close_btn(),
+    ]])
     safe_edit(app, cq.message.chat.id, cq.message.id, HELP.get(section, "?"), reply_markup=kb)
 
 
@@ -360,7 +388,20 @@ def _cookie_list_kb(chat_id):
     ]
     off_label = ("✅ " if active.lower() in ("off", "none", "disabled") else "") + "🚫 Off (no cookies)"
     rows.append([InlineKeyboardButton(off_label, callback_data="ck:off")])
+    rows.append([
+        InlineKeyboardButton("⚙️ Settings", callback_data="settingsback"),
+        ui.close_btn(),
+    ])
     return InlineKeyboardMarkup(rows)
+
+
+@app.on_callback_query(filters.regex(r"^ckopen$"))
+@guarded
+def cb_cookie_open(client, cq):
+    safe_answer(cq)
+    safe_edit(app, cq.message.chat.id, cq.message.id,
+              _cookie_list_text(cq.message.chat.id),
+              reply_markup=_cookie_list_kb(cq.message.chat.id))
 
 
 @app.on_callback_query(filters.regex(r"^ck:"))
@@ -447,69 +488,80 @@ def _settings_kb(chat_id):
     clean_on = state.get_autoclean(chat_id)
     doc_on = state.get_as_document(chat_id)
     media_on = state.get_media_group(chat_id)
-    rows = [
-        [InlineKeyboardButton(
-            "🧹 Auto-clean: " + ("✅ ON" if clean_on else "⬜ OFF"),
-            callback_data="toggle_autoclean")],
-        [InlineKeyboardButton(
-            "📄 Send as document: " + ("✅ ON" if doc_on else "⬜ OFF"),
-            callback_data="toggle_as_document")],
-        [InlineKeyboardButton(
-            "🖼 Albums: " + ("✅ ON" if media_on else "⬜ OFF"),
-            callback_data="toggle_albums")],
-        [InlineKeyboardButton(f"☁️ Drive ({len(config.DRIVE_ACCOUNTS)} account"
-                              f"{'s' if len(config.DRIVE_ACCOUNTS) != 1 else ''}) ▸",
-                              callback_data="acctmenu")],
-        [InlineKeyboardButton("➖", callback_data="splitstep:-1"),
-         InlineKeyboardButton(f"✂️ Split: {state.get_split_size_mb(chat_id)} MB",
-                              callback_data="splitsize_custom"),
-         InlineKeyboardButton("➕", callback_data="splitstep:1")],
-        [InlineKeyboardButton("✏️ Custom size", callback_data="splitsize_custom"),
-         InlineKeyboardButton("♻️ Max (2000)", callback_data="splitstep:max")],
-    ]
+    subs_on = bool(state.get_prefs(chat_id).get("embed_subs", False))
     from . import seedr_driver
     _tmode = state.get_torrent_mode(chat_id).upper()
     _n_sd = len(seedr_driver.list_account_names())
-    rows.append([InlineKeyboardButton(
-        f"🌱 Seedr ({_n_sd}) • Torrent: {_tmode} ▸",
-        callback_data="seedrmenu",
-    )])
+    rows = [
+        [
+            InlineKeyboardButton("🧹 Auto-clean: " + ("✅" if clean_on else "⬜"), callback_data="toggle_autoclean"),
+            InlineKeyboardButton("📄 As Doc: " + ("✅" if doc_on else "⬜"), callback_data="toggle_as_document"),
+        ],
+        [
+            InlineKeyboardButton("🖼 Albums: " + ("✅" if media_on else "⬜"), callback_data="toggle_albums"),
+            InlineKeyboardButton("💬 Subtitles: " + ("✅" if subs_on else "⬜"), callback_data="toggle_subs_settings"),
+        ],
+        [
+            InlineKeyboardButton("➖", callback_data="splitstep:-1"),
+            InlineKeyboardButton(f"✂️ Split: {state.get_split_size_mb(chat_id)} MB", callback_data="splitsize_custom"),
+            InlineKeyboardButton("➕", callback_data="splitstep:1"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Custom Split", callback_data="splitsize_custom"),
+            InlineKeyboardButton("♻️ Max (2000M)", callback_data="splitstep:max"),
+        ],
+        [
+            InlineKeyboardButton(f"☁️ Cloud ({len(config.DRIVE_ACCOUNTS)}) ▸", callback_data="acctmenu"),
+            InlineKeyboardButton("🍪 Cookies ▸", callback_data="ckopen"),
+        ],
+        [
+            InlineKeyboardButton(f"🌱 Seedr ({_n_sd}) • {_tmode} ▸", callback_data="seedrmenu"),
+        ],
+        [
+            InlineKeyboardButton("🏠 Home", callback_data="help:back"),
+            ui.close_btn(),
+        ],
+    ]
     return InlineKeyboardMarkup(rows)
 
 def _settings_text(chat_id):
     clean_on = state.get_autoclean(chat_id)
     doc_on = state.get_as_document(chat_id)
     media_on = state.get_media_group(chat_id)
-    clean_line = (
-        "🧹 <b>Auto-clean</b>: on — a finished job deletes your link/command "
-        "message and my status message, leaving only the delivered file "
-        "(or the Drive link, if nothing went to Telegram)."
-        if clean_on else
-        "🧹 <b>Auto-clean</b>: off — command and status messages stay in the chat."
-    )
-    doc_line = (
-        "📄 <b>As document</b>: on — everything uploads as a plain file "
-        "instead of a video/audio/photo, skipping Telegram's re-encoding "
-        "and thumbnail generation (keeps exact quality, no inline player)."
-        if doc_on else
-        "📄 <b>As document</b>: off — videos/audio/photos upload as their "
-        "native type with previews and streaming."
-    )
-    acct = state.get_drive_account(chat_id) or "—"
-    album_line = (
-        "🖼 <b>Albums</b>: on — photos go out in groups of up to 10 "
-        "(one send instead of ten)."
-        if media_on else
-        "🖼 <b>Albums</b>: off — every photo uploads individually."
-    )
-    extra = (f"\n\n☁️ <b>Drive</b>: {len(config.DRIVE_ACCOUNTS)} account(s), "
-             f"this chat uploads to <code>{esc(acct)}</code>.")
-    split_line = (f"\n✂️ <b>Split size</b>: Telegram uploads are split into "
-                  f"{state.get_split_size_mb(chat_id)} MB parts (inline <code>-s 500m</code> also works).")
+    subs_on = bool(state.get_prefs(chat_id).get("embed_subs", False))
+    ckind, ctarget = state.get_cloud_target(chat_id)
+    cloud_val = f"🌐 <code>rclone:{esc(ctarget)}</code>" if ckind == "rclone" else f"☁️ <code>{esc(ctarget or '—')}</code>"
+    ck_prof = state.get_prefs(chat_id).get("active_cookie", "global")
+    ck_path = state.resolve_cookie_path(chat_id)
+    ck_val = f"<code>{esc(ck_prof)}</code>" + ("" if ck_path else " (<i>off</i>)")
     from . import seedr_driver
-    torrent_line = (f"\n🧲 <b>Torrent</b>: <code>{esc(state.get_torrent_mode(chat_id).upper())}</code> "
-                    f"({len(seedr_driver.list_account_names())} Seedr account(s))")
-    return f"⚙️ <b>Settings</b> <i>(this chat only)</i>\n\n{clean_line}\n\n{doc_line}\n\n{album_line}{extra}{split_line}{torrent_line}"
+    t_val = f"<code>{esc(state.get_torrent_mode(chat_id).upper())}</code> ({len(seedr_driver.list_account_names())} Seedr)"
+    rows = [
+        ("🧹 <b>Auto-clean</b>", "🟢 ON" if clean_on else "⚪ OFF"),
+        ("📄 <b>As document</b>", "🟢 ON" if doc_on else "⚪ OFF"),
+        ("🖼 <b>Photo albums</b>", "🟢 ON (up to 10)" if media_on else "⚪ OFF"),
+        ("💬 <b>Embed subtitles</b>", "🟢 ON" if subs_on else "⚪ OFF"),
+        ("✂️ <b>Telegram split</b>", f"<code>{state.get_split_size_mb(chat_id)} MB</code> (or <code>-s 500m</code>)"),
+        ("☁️ <b>Cloud target</b>", cloud_val),
+        ("🍪 <b>Cookie profile</b>", ck_val),
+        ("🧲 <b>Torrent engine</b>", t_val),
+    ]
+    return ui.card(
+        "⚙️ Chat Settings",
+        rows,
+        subtitle="<i>Preferences apply to this chat only.</i>",
+        quote_rows=True,
+    )
+
+
+@app.on_callback_query(filters.regex(r"^toggle_subs_settings$"))
+@guarded
+def cb_toggle_subs_settings(client, cq):
+    chat_id = cq.message.chat.id
+    new_val = not bool(state.get_prefs(chat_id).get("embed_subs", False))
+    state.set_pref(chat_id, "embed_subs", new_val)
+    safe_answer(cq, "Subtitles " + ("enabled" if new_val else "disabled"))
+    safe_edit(app, chat_id, cq.message.id, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
 
 @app.on_message(filters.command("settings") & Authorized)
 @guarded
@@ -1735,11 +1787,9 @@ def _download_gdrive_single(client, chat_id, msg_id, task_id, meta, task_dir):
         samples.append((done, now))
         if len(samples) > 6:
             samples.pop(0)
-        text = (
-            f"⬇️ <b>Downloading from Drive…</b>\n"
-            f"📄 <code>{esc(fname)}</code>\n"
-            f"{progress_line('⬇️', done, tot)}\n"
-            f"⚡ {smooth_speed(samples)}"
+        text = ui.transfer_card(
+            "⬇️", "Downloading from Drive", fname, done, tot,
+            speed=smooth_speed(samples),
         )
         throttled_edit(client, chat_id, msg_id, text, markup=cancel_kb(task_id))
 
@@ -2168,18 +2218,18 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
         pref = progress_prefix_fn() if progress_prefix_fn else ""
         if pref:
             pref += "\n"
-        summary = (f"{pref}✅ <b>{esc(os.path.basename(fpath))}</b>\n"
-                   f"📦 <code>{fmtsz(size)}</code>"
-                   + (f" • 🎬 {qline}" if qline else "") +
-                   f" → {config.DEST_LABEL[dest]}")
-        if folder and dest == "drive":
-            summary += f" 📁<code>{esc(folder)}</code>"
         title = (info or {}).get("title") if isinstance(info, dict) else None
-        if title and dest != "telegram":
-            summary = f"🎬 {esc(str(title)[:80])}\n{summary}"
+        sum_rows = [
+            ("📦 <b>Size</b>", f"<code>{fmtsz(size)}</code>"),
+            ("🎬 <b>Quality</b>", f"<code>{esc(qline)}</code>" if qline else None),
+            ("🎯 <b>Target</b>", config.DEST_LABEL[dest] + (f" / 📁 <code>{esc(folder)}</code>" if folder and dest == "drive" else "")),
+            ("⏱ <b>Elapsed</b>", f"<code>{fmt_time(int(time.time() - t_start))}</code>"),
+        ]
+        head_title = f"✅ {esc(os.path.basename(fpath))}"
+        sub = f"🎬 {esc(str(title)[:80])}" if (title and dest != "telegram") else None
+        summary = f"{pref}" + ui.card(head_title, sum_rows, subtitle=sub)
         if links:
-            summary += "\n" + "\n".join(links)
-        summary += f"\n⏱ {fmt_time(int(time.time() - t_start))}"
+            summary += "\n\n" + "\n".join(links)
         # in batch mode the per-link completion is attached to the batch
         # log (with its Drive buttons when mirrored); the final batch
         # summary lands as its own message. A single link keeps the
@@ -2253,6 +2303,9 @@ def auto_leech(client, message):
         if kind == "drive_page":
             from .handlers_drive import handle_drive_page_jump
             return handle_drive_page_jump(client, message, target)
+        if kind == "drive_search":
+            from .handlers_drive import handle_drive_search_input
+            return handle_drive_search_input(client, message, target)
         if kind == "unzipmulti_collect":
             from .handlers_zip import handle_multi_collect
             return handle_multi_collect(client, message, target)

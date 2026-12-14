@@ -3,9 +3,9 @@ import os, re, time, shutil, subprocess, threading
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from . import config, state, drive, uploader, log
+from . import config, state, drive, uploader, log, ui
 from .core import app
-from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, fmt_time, autoclean_if_enabled, guarded, esc, split_dash_args, file_anchor, done_kb as mk_kb
+from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, fmt_time, autoclean_if_enabled, guarded, safe_edit, safe_answer, esc, split_dash_args, file_anchor, done_kb as mk_kb
 from .dispatcher import LiveDispatcher
 from .handlers_core import Authorized, AdminOnly, cancel_kb
 
@@ -92,11 +92,59 @@ def _gdl_env_for(url):
     return None
 
 
+def _delete_gdl_config():
+    from . import datastore
+    removed_local = False
+    for p in (config.GDL_CONFIG_FILE, config.ROOT_GDL_CONFIG):
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+                removed_local = True
+            except OSError:
+                pass
+    removed_drive = False
+    try:
+        removed_drive = bool(datastore.delete_remote_datafile("gallery-dl.conf"))
+    except Exception:
+        pass
+    return removed_local, removed_drive
+
+
+def _gdlconf_view():
+    cfg = state.resolve_gdl_config()
+    status = f"<code>{esc(os.path.relpath(cfg, config._BASE_DIR))}</code>" if cfg else "<i>none</i>"
+    text = ui.card(
+        "🖼 gallery-dl Configuration",
+        [
+            ("📄 <b>Active file</b>", status),
+            ("⚙️ <b>Env overrides</b>", f"<code>{len(config.GALLERY_DL_OPTIONS)}</code> key(s)"),
+        ],
+        footer="\nReply to a JSON <code>gallery-dl.conf</code> with <code>/gdlconf</code> to install, or use <code>/gdlconf del</code> to remove.",
+        quote_rows=True,
+    )
+    rows = []
+    if cfg:
+        rows.append([
+            InlineKeyboardButton("📄 View JSON", callback_data="gdlconf:view"),
+            InlineKeyboardButton("🗑 Remove Config", callback_data="gdlconf:del"),
+        ])
+    rows.append([ui.close_btn()])
+    return text, InlineKeyboardMarkup(rows)
+
+
 @app.on_message(filters.command("gdlconf") & AdminOnly)
 @guarded
 def cmd_gdlconf(client, message):
-    """Upload or inspect gallery-dl.conf (anasty17 MLTB style), mirrored to Drive."""
+    """Upload, inspect, or delete gallery-dl.conf (anasty17 MLTB style)."""
     from . import datastore
+    parts = (message.text or message.caption or "").split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+    if arg in ("del", "rm", "delete", "clear", "remove"):
+        loc, drv = _delete_gdl_config()
+        return message.reply_text(
+            f"🗑 <b>gallery-dl.conf removed</b> (local={loc}, Drive={drv})."
+            if (loc or drv) else "ℹ️ No <code>gallery-dl.conf</code> is currently installed."
+        )
     doc_msg = message if message.document else (
         message.reply_to_message if (message.reply_to_message and message.reply_to_message.document) else None
     )
@@ -128,14 +176,40 @@ def cmd_gdlconf(client, message):
             except OSError:
                 pass
             return message.reply_text(f"❌ Invalid JSON in gallery-dl.conf: <code>{esc(str(e)[:200])}</code>")
-    cfg = state.resolve_gdl_config()
-    status = f"<code>{esc(os.path.relpath(cfg, config._BASE_DIR))}</code>" if cfg else "<i>none</i>"
-    message.reply_text(
-        "🖼 <b>gallery-dl Config (MLTB-style)</b>\n\n"
-        f"Active config: {status}\n"
-        f"Env overrides (<code>GALLERY_DL_OPTIONS</code>): <code>{len(config.GALLERY_DL_OPTIONS)}</code> key(s)\n\n"
-        "Reply to a <code>gallery-dl.conf</code> JSON file with <code>/gdlconf</code> to install it."
-    )
+    text, kb = _gdlconf_view()
+    message.reply_text(text, reply_markup=kb)
+
+
+@app.on_callback_query(filters.regex(r"^gdlconf:(view|del|back)$"))
+@guarded
+def cb_gdlconf(client, cq):
+    if config.ADMIN_ID and (not cq.from_user or str(cq.from_user.id) != config.ADMIN_ID):
+        return safe_answer(cq, "🔒 Admin only.", show_alert=True)
+    action = cq.data.split(":", 1)[1]
+    if action == "del":
+        loc, drv = _delete_gdl_config()
+        safe_answer(cq, "🗑 Removed" if (loc or drv) else "Already empty")
+        text, kb = _gdlconf_view()
+        return safe_edit(app, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
+    if action == "view":
+        safe_answer(cq)
+        cfg = state.resolve_gdl_config()
+        if not cfg:
+            text, kb = _gdlconf_view()
+            return safe_edit(app, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
+        try:
+            raw = open(cfg, encoding="utf-8", errors="replace").read()[:3200]
+        except OSError as e:
+            raw = f"Error reading file: {e}"
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("⬅️ Back", callback_data="gdlconf:back"),
+            InlineKeyboardButton("🗑 Remove", callback_data="gdlconf:del"),
+        ]])
+        return safe_edit(app, cq.message.chat.id, cq.message.id,
+                         f"📄 <b>gallery-dl.conf</b>\n<pre>{esc(raw)}</pre>", reply_markup=kb)
+    safe_answer(cq)
+    text, kb = _gdlconf_view()
+    safe_edit(app, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
 
 
 def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
@@ -683,14 +757,13 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                 )
             hint = ""
             low_tail = log_tail.lower()
-            if "simpcity" in (url or "").lower() and ("authrequired" in low_tail or "logged-in" in low_tail or "403" in low_tail):
+            if "403" in low_tail or "cloudflare" in low_tail or "ddos" in low_tail or "challenge" in low_tail:
                 hint = (
-                    "\n💡 <b>SimpCity tip:</b> Export cookies while logged in with "
-                    "<b>Stay logged in</b> checked (must include <code>ogaddgmetaprof_user</code>), "
-                    "then upload via <code>/cookie simpcity</code>."
+                    "\n💡 <b>403 / WAF block:</b> This server's datacenter IP is blocked by DDoS-Guard/Cloudflare. "
+                    "Route this site through an unblocked proxy in <code>/gdlconf</code>."
                 )
-            elif "authrequired" in low_tail or "authenticationerror" in low_tail:
-                hint = "\n💡 Site requires login cookies — upload a Netscape <code>cookies.txt</code> via <code>/cookie &lt;site&gt;</code>."
+            elif "authrequired" in low_tail or "authenticationerror" in low_tail or "logged-in" in low_tail:
+                hint = "\n💡 Site requires login cookies — export a Netscape <code>cookies.txt</code> while logged in and upload via <code>/cookie &lt;site&gt;</code>."
             return throttled_edit(
                 client, chat_id, msg_id,
                 "❌ Nothing downloaded.\n" + (f"<code>{esc(err)}</code>\n" if err else "") +

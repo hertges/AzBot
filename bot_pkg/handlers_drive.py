@@ -3,7 +3,7 @@ import os, threading
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from . import config, drive, state, log, uploader
+from . import config, drive, state, log, uploader, ui
 from .core import app
 from .utils import fmtsz, guarded, safe_edit, safe_answer, esc, new_task_id, throttled_edit, cancel_kb, file_anchor, share_btn, progress_line, smooth_speed
 from .handlers_core import Authorized
@@ -75,15 +75,14 @@ def _render(chat_id, page=0):
     if total_pages > 1:
         count_line += f" — page {page + 1} of {total_pages}"
     acct = _acct(chat_id)
-    head = f"☁️ <b>Drive</b> <i>[{esc(acct)}]</i>" if acct else "☁️ <b>Drive</b>"
-    text = f"{head}\n📍 {breadcrumb}\n\n{count_line}"
-    if n:
-        total_bytes = sum(int(f.get("size") or 0) for f in files)
-        n_dirs = sum(1 for f in files if f.get("mimeType") == FOLDER_MIME)
-        bits = [fmtsz(total_bytes)]
-        if n_dirs:
-            bits.append(f"{n_dirs} 📁")
-        text += f"\n{' • '.join(bits)}"
+    total_bytes = sum(int(f.get("size") or 0) for f in files) if n else 0
+    n_dirs = sum(1 for f in files if f.get("mimeType") == FOLDER_MIME) if n else 0
+    head_rows = [
+        ("📍 <b>Path</b>", f"<code>{esc(breadcrumb)}</code>"),
+        ("📦 <b>Contents</b>", f"{count_line}" + (f" • <code>{fmtsz(total_bytes)}</code>" if n else "") + (f" • {n_dirs} 📁" if n_dirs else "")),
+    ]
+    title = f"☁️ Google Drive [{esc(acct)}]" if acct else "☁️ Google Drive"
+    text = ui.card(title, head_rows, quote_rows=True)
 
     rows = []
     if len(nav) > 1:
@@ -100,9 +99,15 @@ def _render(chat_id, page=0):
     if len(nav_row) > 1:
         rows.append(nav_row)
 
-    bottom = [InlineKeyboardButton("📁 New folder", callback_data="drvnewfolder"),
-              InlineKeyboardButton("🔄 Refresh", callback_data="drvrefresh")]
-    rows.append(bottom)
+    rows.append([
+        InlineKeyboardButton("🔍 Search", callback_data="drvsearch"),
+        InlineKeyboardButton("📁 New Folder", callback_data="drvnewfolder"),
+        InlineKeyboardButton("🔄 Refresh", callback_data="drvrefresh"),
+    ])
+    rows.append([
+        InlineKeyboardButton("⚙️ Switch Account", callback_data="acctmenu"),
+        ui.close_btn(),
+    ])
 
     return text, InlineKeyboardMarkup(rows)
 
@@ -412,6 +417,40 @@ def cb_drive_rename_prompt(client, cq):
     item_id = cq.data.split(":", 1)[1]
     state.set_awaiting_input(cq.message.chat.id, ("drive_rename", _acct(cq.message.chat.id)), item_id)
     safe_edit(app, cq.message.chat.id, cq.message.id, "✏️ Reply with the new name (or wait 2 minutes to cancel).")
+
+
+@app.on_callback_query(filters.regex(r"^drvsearch$"))
+@guarded
+def cb_drive_search_prompt(client, cq):
+    safe_answer(cq)
+    state.set_awaiting_input(cq.message.chat.id, "drive_search", cq.message.id)
+    safe_edit(
+        app, cq.message.chat.id, cq.message.id,
+        "🔍 <b>Search Google Drive</b>\n\nReply with a filename or keyword (within 2 minutes).",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="drvback")]]),
+    )
+
+
+def handle_drive_search_input(client, message, browser_msg_id):
+    q = (message.text or "").strip()
+    if not q:
+        return message.reply_text("⚠️ Empty search query.")
+    files = drive.search_files(q, account=_acct(message.chat.id))
+    if not files:
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔍 Search Again", callback_data="drvsearch"),
+            InlineKeyboardButton("⬅️ Back", callback_data="drvback"),
+        ]])
+        return safe_edit(app, message.chat.id, browser_msg_id,
+                         f"🔍 No Drive results for <code>{esc(q)}</code>.", reply_markup=kb)
+    rows = [_file_row(f) for f in files[:PAGE_SIZE]]
+    rows.append([
+        InlineKeyboardButton("🔍 Search Again", callback_data="drvsearch"),
+        InlineKeyboardButton("⬅️ Back", callback_data="drvback"),
+    ])
+    safe_edit(app, message.chat.id, browser_msg_id,
+              f"🔍 <b>Drive Search:</b> <code>{esc(q)}</code> ({len(files)} match(es))",
+              reply_markup=InlineKeyboardMarkup(rows), disable_web_page_preview=True)
 
 
 @app.on_callback_query(filters.regex(r"^drvnewfolder$"))
