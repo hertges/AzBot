@@ -476,7 +476,7 @@ def _zm_kb(split_bytes=None):
          InlineKeyboardButton("✂️ 250M", callback_data="zmsplit:250"),
          InlineKeyboardButton("✂️ 500M", callback_data="zmsplit:500"),
          InlineKeyboardButton("✂️ 1000M", callback_data="zmsplit:1000"),
-         InlineKeyboardButton("✂️ 1900M", callback_data="zmsplit:1900")],
+         InlineKeyboardButton("✂️ 2000M", callback_data="zmsplit:2000")],
         [InlineKeyboardButton("✖ Cancel", callback_data="zmcancel")],
     ])
 

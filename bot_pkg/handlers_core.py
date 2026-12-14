@@ -441,9 +441,12 @@ def _settings_kb(chat_id):
         [InlineKeyboardButton(f"☁️ Drive ({len(config.DRIVE_ACCOUNTS)} account"
                               f"{'s' if len(config.DRIVE_ACCOUNTS) != 1 else ''}) ▸",
                               callback_data="acctmenu")],
-        [InlineKeyboardButton(f"✂️ Split size: {state.get_split_size_mb(chat_id)} MB",
-                              callback_data="splitsize_menu"),
-         InlineKeyboardButton("✏️ Custom", callback_data="splitsize_custom")],
+        [InlineKeyboardButton("➖", callback_data="splitstep:-1"),
+         InlineKeyboardButton(f"✂️ Split: {state.get_split_size_mb(chat_id)} MB",
+                              callback_data="splitsize_custom"),
+         InlineKeyboardButton("➕", callback_data="splitstep:1")],
+        [InlineKeyboardButton("✏️ Custom size", callback_data="splitsize_custom"),
+         InlineKeyboardButton("♻️ Max (2000)", callback_data="splitstep:max")],
     ]
     from . import seedr_driver
     _tmode = state.get_torrent_mode(chat_id).upper()
@@ -692,7 +695,7 @@ def cb_toggle_albums(client, cq):
     safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
 
 
-SPLIT_SIZES_MB = [50, 100, 250, 500, 1000, 1500, 1900, 2000]
+SPLIT_SIZES_MB = [10, 50, 100, 250, 500, 700, 1000, 1500, 1900, 2000]
 
 
 @app.on_callback_query(filters.regex(r"^splitsize_menu$"))
@@ -703,6 +706,26 @@ def cb_splitsize_menu(client, cq):
     nxt = next((s for s in SPLIT_SIZES_MB if s > cur), SPLIT_SIZES_MB[0])
     state.set_split_size_mb(chat_id, nxt)
     cq.answer(f"Split size {nxt} MB")
+    safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
+
+
+@app.on_callback_query(filters.regex(r"^splitstep:"))
+@guarded
+def cb_splitstep(client, cq):
+    """➖/➕ walk the preset list; 'max' jumps to 2000 MB."""
+    chat_id = cq.message.chat.id
+    cur = state.get_split_size_mb(chat_id)
+    arg = cq.data.split(":", 1)[1]
+    if arg == "max":
+        new = SPLIT_SIZES_MB[-1]
+    elif arg == "1":
+        new = next((s for s in SPLIT_SIZES_MB if s > cur), SPLIT_SIZES_MB[-1])
+    else:
+        new = next((s for s in reversed(SPLIT_SIZES_MB) if s < cur), SPLIT_SIZES_MB[0])
+    if new == cur:
+        return cq.answer("Already at the " + ("maximum" if new >= cur and arg != "-1" else "minimum"))
+    state.set_split_size_mb(chat_id, new)
+    cq.answer(f"Split size {new} MB")
     safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
 
 
@@ -717,11 +740,18 @@ def cb_splitsize_custom(client, cq):
 
 def handle_split_size_input(client, message):
     """Pending 'split_size_mb' text from /settings → custom split size."""
-    raw = (message.text or "").strip().lower().replace("mb", "").replace("m", "").strip()
+    raw = (message.text or "").strip().lower().replace(" ", "")
+    mult = 1
+    if raw.endswith(("gb", "g")):
+        mult, raw = 1024, raw.rstrip("gb")
+    else:
+        raw = raw.rstrip("mb")
     try:
-        mb = int(float(raw))
+        mb = int(round(float(raw) * mult))
     except (TypeError, ValueError):
-        return message.reply_text("❌ That doesn't look like a number — split size unchanged.")
+        return message.reply_text("❌ That doesn't look like a size — try <code>700</code>, <code>700mb</code> or <code>1.5g</code>. Split size unchanged.")
+    if mb < 10 or mb > 2000:
+        return message.reply_text("❌ Split size must be between <b>10</b> and <b>2000</b> MB. Unchanged.")
     state.set_split_size_mb(message.chat.id, mb)
     real = state.get_split_size_mb(message.chat.id)
     return message.reply_text(

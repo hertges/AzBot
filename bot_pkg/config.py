@@ -96,7 +96,9 @@ IG_WEBHOOK_PATH = os.environ.get("IG_WEBHOOK_PATH", "/ig/webhook") or "/ig/webho
 # Telegram's hard per-file cap for bot uploads over MTProto (what Pyrogram
 # uses). This is the real ceiling regardless of client library — there is
 # no "native" way past it without switching to a user account.
-TG_MAX_FILE_BYTES = 2 * 1000 * 1000 * 1000  # ~2GB
+# Telegram's cap is 2000 MiB (2,097,152,000 B). The old 2*10^9 was only
+# 1907 MiB — that is why "2000 MB" parts silently came out as ~1900.
+TG_MAX_FILE_BYTES = 2000 * 1024 * 1024
 
 # Concurrent per-job upload workers (LiveDispatcher). Default 1 on sub-512MB
 # containers; raise via env (UPLOAD_WORKERS) if you have headroom.

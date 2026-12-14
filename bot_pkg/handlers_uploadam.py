@@ -346,6 +346,8 @@ def _bridge_via_drive(client, message, reply):
             if state.is_cancelled(task_id):
                 raise state.CancelledError("cancelled by user")
         path = client.download_media(reply, file_name=os.path.join(work, ""), progress=_dl_prog)
+        if state.is_cancelled(task_id):
+            raise state.CancelledError("cancelled by user")   # path would be a partial file
         if not path:
             return safe_edit(client, message.chat.id, status.id, "❌ Couldn't download that file.")
         name = os.path.basename(path)
@@ -354,8 +356,16 @@ def _bridge_via_drive(client, message, reply):
         safe_edit(client, message.chat.id, status.id,
                   f"⬆️ Uploading <code>{esc(name)}</code> ({fmtsz(size)}) to Drive "
                   f"as a temporary copy…")
-        info = drive.upload_file_full(path, task_id=task_id, chat_id=message.chat.id,
-                                      make_public=False)
+        try:
+            info = drive.upload_file_full(path, task_id=task_id, chat_id=message.chat.id,
+                                          make_public=False)
+        except state.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"upload.am bridge: Drive staging failed: {e}")
+            return safe_edit(client, message.chat.id, status.id,
+                             f"❌ Drive staging failed: <code>{esc(str(e)[:220])}</code>\n"
+                             f"Nothing was sent to upload.am.")
         if not info:
             return safe_edit(client, message.chat.id, status.id,
                              "❌ Drive upload failed — nothing was sent to upload.am.")
@@ -411,6 +421,8 @@ def cmd_ua(client, message):
         ok = _delete_ua_file(uid)
         return message.reply_text(f"🗑 Deleted <code>{esc(uid)}</code>." if ok else f"❌ Couldn't delete <code>{esc(uid)}</code>.")
     reply = message.reply_to_message
+    if not url and not reply and message.media:
+        reply = message          # `/ua` typed as the caption of the file itself
     if not url and reply:
         if reply.media or reply.document:
             # upload.am only fetches URLs, so a Telegram file has to be given a

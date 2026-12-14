@@ -310,11 +310,12 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
             meta["parents"] = [pid]
     elif config.DRIVE_FOLDER_ID:
         meta["parents"] = [config.DRIVE_FOLDER_ID]
-    if not make_public:
-        # Uploads land PRIVATE even inside a shared folder: without this,
-        # a file dropped into a shared DRIVE_FOLDER_ID/subfolder inherits
-        # the parent's "anyone" permission and is world-readable.
-        meta["inheritedPermissionsDisabled"] = True
+    # NOTE: do NOT send "inheritedPermissionsDisabled" in the create body.
+    # Google only accepts it from an ORGANIZER of a shared drive; on a normal
+    # My Drive / shared-folder account the resumable-session request is
+    # rejected with 403 "insufficientFilePermissions" — which broke EVERY
+    # upload (/m, /ua, /zm …). Privacy is applied best-effort AFTER the
+    # upload instead (see below), and can never fail the upload itself.
 
     media = MediaFileUpload(fpath, chunksize=4 * 1024 * 1024, resumable=True)
     req = srv.files().create(body=meta, media_body=media,
@@ -357,10 +358,22 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
             _pub_ok = True
         except Exception as e:
             logger.warning(f"Drive permission set failed for {response.get('id')}: {e}")
+    _now_public = _pub_ok or is_public(response)
+    if not make_public and _now_public:
+        # The parent folder is shared "anyone" and the file inherited it —
+        # try to cut inheritance (works where the account may; silently
+        # skipped otherwise, and the card then honestly shows 🔒 Make private).
+        try:
+            with _api_lock:
+                srv.files().update(fileId=response["id"],
+                                   body={"inheritedPermissionsDisabled": True},
+                                   supportsAllDrives=True).execute()
+            _now_public = False
+        except Exception as e:
+            logger.info(f"Drive: couldn't disable inherited sharing ({str(e)[:80]}) — file keeps parent's access")
     link = response.get("webViewLink") or f"https://drive.google.com/file/d/{response['id']}/view"
     logger.info(f"Drive[{acct}] upload done — {fpath} -> {link}")
-    return {"id": response["id"], "link": link,
-            "public": _pub_ok or is_public(response)}
+    return {"id": response["id"], "link": link, "public": _now_public}
 
 def delete_file(file_id, account=None):
     with _api_lock:

@@ -234,7 +234,7 @@ Authorized = filters.create(_auth)
 @app.on_message(filters.command("px") & Authorized)
 @guarded
 def cmd_px(client, message):
-    parts = (message.text or "").split()
+    parts = (message.text or message.caption or "").split()
     if len(parts) >= 3 and parts[1].lower() in ("del", "rm", "delete"):
         fid = parts[2].strip().rstrip("/")
         if "/" in fid:  # a pasted pixeldrain URL works too
@@ -242,6 +242,8 @@ def cmd_px(client, message):
         ok = _delete_px_file(fid)
         return message.reply_text(f"🗑 Deleted <code>{esc(fid)}</code>." if ok else f"❌ Couldn't delete <code>{esc(fid)}</code>.")
     reply = message.reply_to_message
+    if not (reply and (reply.media or reply.document)) and message.media:
+        reply = message          # `/px` as the CAPTION of the file itself
     if not reply or not (reply.media or reply.document):
         return message.reply_text(
             "🔗 Reply to a file with <code>/px</code> and I'll upload it to "
@@ -268,6 +270,10 @@ def cmd_px(client, message):
             if state.is_cancelled(task_id):
                 raise state.CancelledError("cancelled by user")
         path = client.download_media(reply, file_name=os.path.join(work, ""), progress=_dl_prog)
+        if state.is_cancelled(task_id):
+            # pyrogram swallows a progress-callback exception and hands back
+            # the PARTIAL file — never upload that.
+            raise state.CancelledError("cancelled by user")
         if not path:
             return safe_edit(client, message.chat.id, status.id, "❌ Couldn't download that file.")
         name, size = os.path.basename(path), os.path.getsize(path)

@@ -100,12 +100,27 @@ def cb_seedr_login_ok(client, cq):
     sess = _pending_logins.get(tok)
     if not sess:
         return cq.answer("Login session expired — run /seedrlogin again.", show_alert=True)
+    cq.answer("Checking with Seedr…")
     try:
-        saved = seedr_driver.finish_device_login(sess["device_code"], sess["name"])
+        saved = seedr_driver.finish_device_login(sess["device_code"], sess["name"], wait=20)
+    except seedr_driver.SeedrPending as e:
+        try:
+            client.send_message(cq.message.chat.id, f"⏳ {esc(str(e))}",
+                                reply_to_message_id=cq.message.id)
+        except Exception:
+            pass
+        return
     except Exception as e:
-        return cq.answer(f"Not authorized yet ({str(e)[:80]})", show_alert=True)
+        logger.warning(f"seedr device login failed: {e}")
+        try:
+            client.send_message(cq.message.chat.id,
+                                f"❌ Seedr login failed: <code>{esc(str(e)[:250])}</code>\n"
+                                f"Fallback: <code>/seedrlogin email password name</code>",
+                                reply_to_message_id=cq.message.id)
+        except Exception:
+            pass
+        return
     _pending_logins.pop(tok, None)
-    cq.answer("✅ Logged in!")
     safe_edit(cq, f"✅ Seedr account <code>{esc(saved)}</code> saved and mirrored to Drive.")
 
 

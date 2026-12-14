@@ -146,20 +146,50 @@ def start_device_login():
     }
 
 
-def finish_device_login(device_code, name):
-    Seedr, _ = _import_seedrcc()
-    with Seedr.from_device_code(device_code) as client:
-        if not getattr(client.token, "access_token", None):
-            try:
-                client.refresh_token()
-            except Exception:
-                pass
-        if not getattr(client.token, "access_token", None):
-            raise RuntimeError(
-                "Seedr returned an empty access_token. "
-                "Try /seedrlogin <email> <password> [name] instead."
-            )
-        client.list_contents()
+class SeedrPending(RuntimeError):
+    """The device code hasn't been approved on seedr.cc yet (keep waiting)."""
+
+
+def finish_device_login(device_code, name, wait=0):
+    """Exchanges an approved device code for a token and saves the account.
+
+    ONE direct request to Seedr's authorize endpoint (seedrcc's own
+    from_device_code() + refresh_token() fired it twice per tap, and a code
+    can be consumed by the first call), with every answer interpreted:
+    pending → SeedrPending (optionally polled for `wait` seconds), real
+    errors → their text, success → verified + saved.
+    """
+    import requests
+    Seedr, Token = _import_seedrcc()
+    deadline = time.time() + max(0, wait)
+    data, last = {}, ""
+    while True:
+        r = requests.get("https://www.seedr.cc/api/device/authorize",
+                         params={"device_code": device_code, "client_id": "seedr_xbmc"},
+                         timeout=20)
+        try:
+            data = r.json() if r.content else {}
+        except ValueError:
+            data = {}
+        if isinstance(data, dict) and data.get("access_token"):
+            break
+        err = ""
+        if isinstance(data, dict):
+            err = str(data.get("error") or data.get("error_description") or "")
+        last = err or f"HTTP {r.status_code}, no access_token in reply"
+        low = last.lower()
+        pending = (not err) or "pending" in low or "slow_down" in low
+        if not pending:
+            raise RuntimeError(f"Seedr refused the code: {last}. Run /seedrlogin again for a fresh code.")
+        if time.time() >= deadline:
+            raise SeedrPending(
+                "Seedr hasn't approved this code yet — open seedr.cc/devices, enter the code "
+                "exactly as shown, then tap the button again.")
+        time.sleep(3)
+    tok = Token(access_token=data["access_token"],
+                refresh_token=data.get("refresh_token"), device_code=device_code)
+    with Seedr(token=tok) as client:
+        client.list_contents()           # verify the token really works
         return save_account(name, client.token)
 
 
