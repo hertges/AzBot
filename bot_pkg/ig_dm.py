@@ -275,9 +275,8 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     disp = None
     # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
     # the master profile (gallery-dl writes back), never in task_dir.
-    import contextlib as _ctx
-    _ck_stack = _ctx.ExitStack()
-    cookie = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
+    # MLTB-style direct cookie path (gallery-dl runs with cookies-update=false)
+    cookie = state.resolve_cookie_path(chat_id)
     try:
         # Shared-media attachments (in-app share button) arrive as signed
         # CDN URLs (scontent-*.cdninstagram.com / lookaside.fbsbx.com /
@@ -353,6 +352,6 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     finally:
         if disp is not None:
             disp.stop()
-        _ck_stack.close()
+        pass
         state.drop_job(task_id)
         shutil.rmtree(task_dir, ignore_errors=True)

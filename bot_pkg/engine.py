@@ -124,7 +124,7 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None):
     # would corrupt it) and never a StringIO (same write-back leaves the
     # stream mangled for a second YoutubeDL). Callers own the file's
     # lifetime via the context manager.
-    if cookie_path:
+    if cookie_path and os.path.isfile(cookie_path):
         opts["cookiefile"] = cookie_path
     if config.YT_DLP_OPTIONS:
         opts.update(config.YT_DLP_OPTIONS)
@@ -647,14 +647,12 @@ def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
                     progress_prefix_fn=None, probed_name=None):
     """Direct file link — downloaded via aria2c (16 connections) when available,
     with an automatic pure-Python requests streaming fallback when aria2c is
-    not installed on the server. Authenticated links get the merged cookie
-    jar on BOTH paths (requests CookieJar / aria2c --load-cookies), from ONE
-    per-job temp file (system temp dir, never inside dest_dir where the
-    file listing would mistake it for the download)."""
-    with state.temp_cookie_file(chat_id) as cookie_path:
-        return _download_direct_inner(url, chat_id, msg_id, task_id, client,
-                                      dest_dir, label, progress_prefix_fn,
-                                      cookie_path, probed_name=probed_name)
+    not installed on the server. Uses the resolved MLTB cookies.txt directly
+    (read-only) on both aria2c (--load-cookies) and requests (MozillaCookieJar)."""
+    cookie_path = state.resolve_cookie_path(chat_id)
+    return _download_direct_inner(url, chat_id, msg_id, task_id, client,
+                                  dest_dir, label, progress_prefix_fn,
+                                  cookie_path, probed_name=probed_name)
 
 
 def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, label=None,

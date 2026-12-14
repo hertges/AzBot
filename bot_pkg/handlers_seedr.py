@@ -8,7 +8,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from . import config, state, drive, seedr_driver, log
 from .core import app
 from .handlers_core import Authorized, AdminOnly, cancel_kb
-from .utils import esc, fmtsz, guarded, safe_edit, new_task_id
+from .utils import esc, fmtsz, guarded, safe_edit, safe_answer, new_task_id
 
 logger = log.get(__name__)
 
@@ -52,12 +52,12 @@ def cmd_seedrlogin(client, message):
         try:
             saved = seedr_driver.password_login(email, password, name)
             return safe_edit(
-                wait_msg,
+                client, message.chat.id, wait_msg.id,
                 f"✅ Seedr account <code>{esc(saved)}</code> verified, saved, and mirrored to Drive.",
             )
         except Exception as e:
             return safe_edit(
-                wait_msg,
+                client, message.chat.id, wait_msg.id,
                 f"❌ Seedr login failed: <code>{esc(str(e)[:200])}</code>",
             )
 
@@ -87,9 +87,12 @@ def _start_login_flow(client, chat_id, name, reply_msg=None):
     )
     msg = reply_msg.reply_text(text, reply_markup=kb, disable_web_page_preview=True) if reply_msg \
         else client.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+    now = time.time()
+    for _k in [k for k, v in list(_pending_logins.items()) if now - v.get("ts", 0) > 1800]:
+        _pending_logins.pop(_k, None)
     _pending_logins[tok] = {
         "device_code": info["device_code"], "name": name,
-        "chat_id": chat_id, "msg_id": msg.id, "ts": time.time(),
+        "chat_id": chat_id, "msg_id": msg.id, "ts": now,
     }
 
 
@@ -167,8 +170,8 @@ def _render_seedr_settings(cq):
         lines.append("<i>none — add one below or run /seedrlogin</i>")
     rows.append([InlineKeyboardButton("➕ Add Seedr account", callback_data="sdaddacct")])
     rows.append([InlineKeyboardButton("⬅️ Back to settings", callback_data="settingsback")])
-    safe_edit(cq, "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+    safe_answer(cq)
 
 
 @app.on_callback_query(filters.regex(r"^seedrmenu$"))
@@ -188,7 +191,7 @@ def cb_seedr_mode(client, cq):
 @app.on_callback_query(filters.regex(r"^sdaddacct$"))
 @guarded
 def cb_seedr_add_acct(client, cq):
-    if config.ADMIN_ID and str(cq.from_user.id) != config.ADMIN_ID:
+    if config.ADMIN_ID and (not cq.from_user or str(cq.from_user.id) != config.ADMIN_ID):
         return cq.answer("Admin only.", show_alert=True)
     name = f"seedr{len(seedr_driver.list_account_names()) + 1}"
     cq.answer("Starting login…")
@@ -198,7 +201,7 @@ def cb_seedr_add_acct(client, cq):
 @app.on_callback_query(filters.regex(r"^sddelacct:"))
 @guarded
 def cb_seedr_del_acct(client, cq):
-    if config.ADMIN_ID and str(cq.from_user.id) != config.ADMIN_ID:
+    if config.ADMIN_ID and (not cq.from_user or str(cq.from_user.id) != config.ADMIN_ID):
         return cq.answer("Admin only.", show_alert=True)
     name = cq.data.split(":", 1)[1]
     ok = seedr_driver.remove_account(name)
@@ -279,10 +282,10 @@ def _browse_view(acct, folder_id=None):
 @app.on_callback_query(filters.regex(r"^sdbr:"))
 @guarded
 def cb_seedr_browse(client, cq):
+    safe_answer(cq)
     _, acct, fid = cq.data.split(":", 2)
     text, kb = _browse_view(acct, fid)
-    safe_edit(cq, text, reply_markup=kb)
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
 
 
 @app.on_callback_query(filters.regex(r"^sdurl:"))

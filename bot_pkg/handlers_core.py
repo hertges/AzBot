@@ -7,8 +7,8 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 from . import config, state, engine, uploader, drive, log
 from .core import app
 from .utils import (new_task_id, throttled_edit, fmtsz, fix_unknown_ext, cancel_kb, bar,
-                    smooth_speed, autoclean_if_enabled, guarded, safe_edit, esc, fmt_time,
-                    file_anchor, done_kb as mk_kb)
+                    smooth_speed, autoclean_if_enabled, guarded, safe_edit, safe_answer, esc, fmt_time,
+                    file_anchor, done_kb as mk_kb, progress_line)
 from .dispatcher import LiveDispatcher
 
 logger = log.get(__name__)
@@ -219,10 +219,12 @@ HELP = {
             "All support batch links + <code>| name</code>. "
             "gallery-dl equivalents: <code>/galleryz</code> (zip → chat), "
             "<code>/galleryzm</code> (zip → Drive)."),
-    "cookies": ("🍪 <b>Cookies</b>\n\n"
-                "<code>/cookie</code> — list profiles\n<code>/cookie &lt;name&gt;</code> — switch active profile\n"
-                "Reply to a Netscape-format <code>cookies.txt</code> with <code>/cookie &lt;name&gt;</code> to add one.\n\n"
-                "Needed for private Instagram accounts, stories/highlights, age-gated videos."),
+    "cookies": ("🍪 <b>Cookies (MLTB-style)</b>\n\n"
+                "• <code>/cookie</code> — view active cookie file &amp; switch profiles\n"
+                "• Reply to a Netscape/JSON <code>cookies.txt</code> with <code>/cookie</code> (saves as <code>global</code>) or <code>/cookie &lt;name&gt;</code>\n"
+                "• <code>/cookie &lt;name&gt;</code> — switch active profile\n"
+                "• <code>/cookie off</code> — disable cookies for this chat without deleting files\n\n"
+                "Also supports <code>cookies.txt</code> in the bot root or <code>YT_COOKIES_URL</code> in <code>.env</code>."),
     "files": ("🗂 <b>Upload targets &amp; chat settings</b>\n\n"
               "<code>/px</code> — reply to a file: upload it to pixeldrain and get a "
               "public download link back (rotates through every "
@@ -317,33 +319,48 @@ def cmd_cookie(client, message):
             f"☁️ Mirrored to Drive: <code>AzBotData/cookies/{esc(os.path.basename(path))}</code>")
     if len(parts) > 1:
         name = parts[1].strip()
+        if name.lower() in ("off", "none", "disable", "disabled"):
+            state.set_pref(message.chat.id, "active_cookie", "off")
+            return message.reply_text("🚫 Cookies disabled for this chat. Use <code>/cookie global</code> to re-enable.")
         if os.path.exists(state.cookie_path(name)):
             state.set_pref(message.chat.id, "active_cookie", name)
             return message.reply_text(f"🍪 Switched to cookie profile <code>{esc(name)}</code>.")
+        if name == "global" and os.path.exists(config.ROOT_COOKIES_FILE):
+            state.set_pref(message.chat.id, "active_cookie", "global")
+            return message.reply_text("🍪 Switched to root <code>cookies.txt</code>.")
         return message.reply_text(
             f"No cookie profile named <code>{esc(name)}</code>. Reply to a cookies.txt file with "
             f"<code>/cookie {esc(name)}</code> to create it.")
-    if not state.list_cookie_profiles():
+    if not state.list_cookie_profiles() and not os.path.exists(config.ROOT_COOKIES_FILE):
         return message.reply_text(
-            "🍪 No cookie profiles yet.\n\n"
-            "Send (or reply to) a Netscape-format <code>cookies.txt</code> with <code>/cookie &lt;name&gt;</code> "
-            "to add one — needed for private Instagram accounts, stories/highlights, and age-gated videos."
+            "🍪 No cookie files found yet.\n\n"
+            "Send (or reply to) a Netscape/JSON <code>cookies.txt</code> with <code>/cookie</code> "
+            "(or <code>/cookie &lt;name&gt;</code>) to add one — or place <code>cookies.txt</code> in the bot root."
         )
     message.reply_text(_cookie_list_text(message.chat.id), reply_markup=_cookie_list_kb(message.chat.id))
 
 
 def _cookie_list_text(chat_id):
     active = state.get_prefs(chat_id).get("active_cookie", "global")
-    return f"🍪 <b>Cookie profiles</b> — active: <code>{esc(active)}</code>\n\nTap a name to switch, ⚙️ to rename/delete."
+    resolved = state.resolve_cookie_path(chat_id)
+    rel = os.path.relpath(resolved, config._BASE_DIR) if resolved else "none (off)"
+    return (
+        f"🍪 <b>Cookie profiles</b> — active: <code>{esc(active)}</code>\n"
+        f"📄 Using file: <code>{esc(rel)}</code>\n\n"
+        "Tap a profile to switch, or ⚙️ to rename/delete."
+    )
 
 def _cookie_list_kb(chat_id):
     active = state.get_prefs(chat_id).get("active_cookie", "global")
     profiles = state.list_cookie_profiles()
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton(("✅ " if p == active else "") + p, callback_data=f"ck:{p}"),
          InlineKeyboardButton("⚙️", callback_data=f"ckmgr:{p}")]
         for p in profiles
-    ])
+    ]
+    off_label = ("✅ " if active.lower() in ("off", "none", "disabled") else "") + "🚫 Off (no cookies)"
+    rows.append([InlineKeyboardButton(off_label, callback_data="ck:off")])
+    return InlineKeyboardMarkup(rows)
 
 
 @app.on_callback_query(filters.regex(r"^ck:"))
@@ -359,13 +376,14 @@ def cb_switch_cookie(client, cq):
 @app.on_callback_query(filters.regex(r"^ckback$"))
 @guarded
 def cb_cookie_back(client, cq):
-    safe_edit(cq, _cookie_list_text(cq.message.chat.id), reply_markup=_cookie_list_kb(cq.message.chat.id))
-    cq.answer()
+    safe_answer(cq)
+    safe_edit(app, cq.message.chat.id, cq.message.id, _cookie_list_text(cq.message.chat.id), reply_markup=_cookie_list_kb(cq.message.chat.id))
 
 
 @app.on_callback_query(filters.regex(r"^ckmgr:"))
 @guarded
 def cb_cookie_manage(client, cq):
+    safe_answer(cq)
     name = cq.data.split(":", 1)[1]
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Use this profile", callback_data=f"ck:{name}")],
@@ -373,20 +391,19 @@ def cb_cookie_manage(client, cq):
          InlineKeyboardButton("🗑 Delete", callback_data=f"ckdel:{name}")],
         [InlineKeyboardButton("⬅️ Back", callback_data="ckback")],
     ])
-    safe_edit(cq, f"🍪 Managing profile <code>{esc(name)}</code>", reply_markup=kb)
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, f"🍪 Managing profile <code>{esc(name)}</code>", reply_markup=kb)
 
 
 @app.on_callback_query(filters.regex(r"^ckdel:"))
 @guarded
 def cb_cookie_delete_confirm(client, cq):
+    safe_answer(cq)
     name = cq.data.split(":", 1)[1]
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Yes, delete", callback_data=f"ckdelok:{name}"),
         InlineKeyboardButton("❌ Cancel", callback_data=f"ckmgr:{name}"),
     ]])
-    safe_edit(cq, f"🗑 Delete cookie profile <code>{esc(name)}</code>? This can't be undone.", reply_markup=kb)
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, f"🗑 Delete cookie profile <code>{esc(name)}</code>? This can't be undone.", reply_markup=kb)
 
 
 @app.on_callback_query(filters.regex(r"^ckdelok:"))
@@ -403,10 +420,10 @@ def cb_cookie_delete(client, cq):
 @app.on_callback_query(filters.regex(r"^ckren:"))
 @guarded
 def cb_cookie_rename_prompt(client, cq):
+    safe_answer(cq)
     name = cq.data.split(":", 1)[1]
     state.set_awaiting_input(cq.message.chat.id, "cookie_rename", name)
-    safe_edit(cq, f"✏️ Reply with the new name for cookie profile <code>{esc(name)}</code> (or wait 2 minutes to cancel).")
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, f"✏️ Reply with the new name for cookie profile <code>{esc(name)}</code> (or wait 2 minutes to cancel).")
 
 
 def handle_cookie_rename(client, message, old_name):
@@ -581,8 +598,8 @@ def _render_drive_accounts(cq):
               "Use /rclone to import an rclone.conf (Mega, OneDrive, Dropbox, S3…).")
     rows.append([InlineKeyboardButton("➕ Add account", callback_data="acctadd")])
     rows.append([InlineKeyboardButton("⬅️ Back to settings", callback_data="settingsback")])
-    safe_edit(cq, text, reply_markup=InlineKeyboardMarkup(rows))
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, text, reply_markup=InlineKeyboardMarkup(rows))
+    safe_answer(cq)
 
 
 @app.on_callback_query(filters.regex(r"^acctmenu$"))
@@ -654,16 +671,16 @@ def cb_acct_set(client, cq):
 @app.on_callback_query(filters.regex(r"^settingsback$"))
 @guarded
 def cb_settings_back(client, cq):
+    safe_answer(cq)
     chat_id = cq.message.chat.id
-    safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
-    cq.answer()
+    safe_edit(app, chat_id, cq.message.id, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
 
 @app.on_callback_query(filters.regex(r"^acctback$"))
 @guarded
 def cb_acct_back(client, cq):
+    safe_answer(cq)
     chat_id = cq.message.chat.id
-    safe_edit(cq, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
-    cq.answer()
+    safe_edit(app, chat_id, cq.message.id, _settings_text(chat_id), reply_markup=_settings_kb(chat_id))
 
 @app.on_callback_query(filters.regex(r"^toggle_autoclean$"))
 @guarded
@@ -1444,7 +1461,10 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
     os.makedirs(task_dir, exist_ok=True)
     try:
         throttled_edit(client, chat_id, msg_id, "🔎 Checking Drive link…", markup=cancel_kb(task_id), force=True)
-        meta = drive.get_file_any(file_id)
+        src_acct = state.get_drive_account(chat_id)
+        meta = drive.get_file_any(file_id, account=src_acct)
+        if isinstance(meta, dict) and meta.get("_account"):
+            src_acct = meta["_account"]
         if not meta:
             return throttled_edit(
                 client, chat_id, msg_id,
@@ -1659,8 +1679,38 @@ def _download_gdrive_single(client, chat_id, msg_id, task_id, meta, task_dir):
     from .utils import safe_filename
     fname = safe_filename(meta.get("name"), "file")
     fpath = os.path.join(task_dir, fname)
-    throttled_edit(client, chat_id, msg_id, f"⬇️ <b>Downloading from Drive…</b>\n<code>{esc(fname)}</code>", markup=cancel_kb(task_id), force=True)
-    drive.download_file_content(meta["id"], fpath, task_id=task_id, mime_type=meta.get("mimeType"))
+    src_acct = meta.get("_account") or state.get_drive_account(chat_id)
+    expected_total = int(meta.get("size") or 0)
+    samples = []
+    last_edit = [0.0]
+
+    def _prog(done, ctotal):
+        now = time.time()
+        tot = ctotal or expected_total
+        if now - last_edit[0] < 2.0 and (not tot or done < tot):
+            return
+        last_edit[0] = now
+        samples.append((done, now))
+        if len(samples) > 6:
+            samples.pop(0)
+        text = (
+            f"⬇️ <b>Downloading from Drive…</b>\n"
+            f"📄 <code>{esc(fname)}</code>\n"
+            f"{progress_line('⬇️', done, tot)}\n"
+            f"⚡ {smooth_speed(samples)}"
+        )
+        throttled_edit(client, chat_id, msg_id, text, markup=cancel_kb(task_id))
+
+    throttled_edit(
+        client, chat_id, msg_id,
+        f"⬇️ <b>Downloading from Drive…</b>\n📄 <code>{esc(fname)}</code>"
+        + (f" ({fmtsz(expected_total)})" if expected_total else ""),
+        markup=cancel_kb(task_id), force=True,
+    )
+    drive.download_file_content(
+        meta["id"], fpath, task_id=task_id,
+        mime_type=meta.get("mimeType"), progress_cb=_prog, account=src_acct,
+    )
 
 
 def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_dir,

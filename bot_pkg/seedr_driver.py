@@ -41,8 +41,8 @@ def _save_file(data):
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
     try:
-        with open(TOKENS_FILE, "rb") as fh:
-            unchanged = fh.read() == open(tmp, "rb").read()
+        with open(TOKENS_FILE, "rb") as fh, open(tmp, "rb") as tfh:
+            unchanged = fh.read() == tfh.read()
     except OSError:
         unchanged = False
     os.replace(tmp, TOKENS_FILE)
@@ -199,11 +199,12 @@ def finish_device_login(device_code, name, wait=0):
         if not pending:
             raise RuntimeError(f"Seedr refused the code: {last}. Run /seedrlogin again for a fresh code.")
         if time.time() >= deadline:
+            detail = "returned an empty token" if (isinstance(data, dict) and data.get("access_token") == "") else raw
             raise SeedrPending(
-                "Seedr hasn't approved this code yet — open seedr.cc/devices (logged in to the "
-                "account you want), enter the code exactly as shown, then tap the button again. "
-                f"Seedr replied: {raw}. If it keeps saying this, run /seedrlogin for a fresh code "
-                "or use /seedrlogin email password name.")
+                "Seedr hasn't approved this code yet (" + detail + ") — open seedr.cc/devices "
+                "(logged in to the account you want), enter the code exactly as shown, then tap "
+                "the button again. If Seedr's device endpoint stays stuck, use "
+                "/seedrlogin email password name instead.")
         time.sleep(3)
     tok = Token(access_token=data["access_token"],
                 refresh_token=data.get("refresh_token"), device_code=device_code)

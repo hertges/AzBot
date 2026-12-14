@@ -221,9 +221,9 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
     # system-temp 0o600 file, never the master profile (tools write their
     # jar back) and never inside task_dir (dispatcher would upload it).
     # Cookies apply to ALL THREE tools incl. torrent (--load-cookies).
-    import contextlib as _ctx
-    _ck_stack = _ctx.ExitStack()
-    cookie_file = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
+    # MLTB-style direct cookie path: gallery-dl (-o extractor.cookies-update=false),
+    # aria2c (--load-cookies), and wget (--load-cookies) all read it without mutating.
+    cookie_file = state.resolve_cookie_path(chat_id)
     # per-URL download-archive ledger (IG-index mechanism, generic): mounted
     # by _build_args for gallery jobs; mirrored to Drive after the run so it
     # survives redeploys — re-running the same URL fetches only NEW items.
@@ -610,7 +610,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                 os.remove(input_file)
             except OSError:
                 pass
-        _ck_stack.close()
+        pass
         try:
             if os.path.exists(job_archive):
                 os.remove(job_archive)     # staged ledger of a failed/cancelled run

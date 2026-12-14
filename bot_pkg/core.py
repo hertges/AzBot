@@ -184,6 +184,10 @@ def start():
         state.reload_from_disk()
     except Exception as e:
         logger.warning(f"datastore settings restore skipped: {e}")
+    try:
+        state.bootstrap_cookies()
+    except Exception as e:
+        logger.warning(f"cookie bootstrap skipped: {e}")
     # Telegram-registered Drive accounts (overrides.json) over env ones.
     try:
         from . import handlers_driveauth
@@ -209,6 +213,10 @@ def start():
         ig_token.start()
     except Exception as e:
         logger.warning(f"ig webhook not started: {e}")
+    try:
+        handlers_pixeldrain.start_keepalive_watchdog()
+    except Exception as e:
+        logger.warning(f"pixeldrain keepalive watchdog skipped: {e}")
     try:
         from . import build_info
         logger.info(f"build: {build_info.build_line()} — if this stamp doesn't move "

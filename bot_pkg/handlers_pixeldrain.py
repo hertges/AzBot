@@ -235,6 +235,16 @@ Authorized = filters.create(_auth)
 @guarded
 def cmd_px(client, message):
     parts = (message.text or message.caption or "").split()
+    if len(parts) >= 2 and parts[1].lower() in ("test", "ping", "keepalive"):
+        keys = KEYS.keys()
+        if not keys:
+            return message.reply_text("⚠️ No <code>PIXELDRAIN_API_KEYS</code> configured.")
+        wait = message.reply_text(f"🧪 Testing {len(keys)} Pixeldrain key(s)…")
+        results = test_all_keys()
+        lines = [f"🧪 <b>Pixeldrain Key Keep-Alive Report</b> ({len(results)} key(s))", ""]
+        for idx, fp, ok, detail in results:
+            lines.append(f"• <b>#{idx}</b> (<code>{esc(fp)}</code>): {'✅' if ok else '❌'} {esc(detail)}")
+        return safe_edit(client, message.chat.id, wait.id, "\n".join(lines))
     if len(parts) >= 3 and parts[1].lower() in ("del", "rm", "delete"):
         fid = parts[2].strip().rstrip("/")
         if "/" in fid:  # a pasted pixeldrain URL works too
@@ -312,6 +322,139 @@ def cmd_px(client, message):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def ping_key(key):
+    """Upload a tiny keep-alive file with `key` and immediately delete it
+    so Pixeldrain registers recent API activity without leaving clutter."""
+    fp = KEYS.fp(key)
+    payload = f"azbot-keepalive {fp} {int(time.time())}\n".encode()
+    try:
+        r = requests.put(
+            f"{BASE}/file/azbot_keepalive_{fp}.txt",
+            data=payload,
+            auth=("", key),
+            timeout=(15, 30),
+        )
+    except Exception as e:
+        return False, f"network error: {e}"
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    fid = data.get("id")
+    if r.status_code in (200, 201) and fid:
+        KEYS.mark_good(key)
+        try:
+            requests.delete(f"{BASE}/file/{fid}", auth=("", key), timeout=(10, 20))
+        except Exception:
+            pass
+        return True, "OK (uploaded & cleaned)"
+    code = data.get("value") or f"http_{r.status_code}"
+    msg = data.get("message") or code
+    kind = KEYS.classify(code)
+    if kind == "dead":
+        KEYS.mark_dead(key, code)
+    elif kind == "rotate":
+        KEYS.mark_full(key, code)
+    return False, f"{code}: {msg}"
+
+
+def test_all_keys():
+    """Run a keep-alive upload+delete test across every configured key."""
+    results = []
+    for idx, key in enumerate(KEYS.keys(), 1):
+        ok, detail = ping_key(key)
+        results.append((idx, KEYS.fp(key), ok, detail))
+    return results
+
+
+_keepalive_started = False
+
+
+def start_keepalive_watchdog():
+    """Background watchdog: pings idle Pixeldrain keys every
+    PIXELDRAIN_KEEPALIVE_DAYS (default 3) so inactive keys stay active."""
+    global _keepalive_started
+    if _keepalive_started or not KEYS.configured():
+        return False
+    try:
+        days = int(os.environ.get("PIXELDRAIN_KEEPALIVE_DAYS", "3") or 0)
+    except ValueError:
+        days = 3
+    if days <= 0:
+        return False
+    _keepalive_started = True
+    interval_s = days * 86400
+
+    def _loop():
+        time.sleep(120)
+        while True:
+            try:
+                st = KEYS.load()
+                now = time.time()
+                for idx, key in enumerate(KEYS.keys(), 1):
+                    fp = KEYS.fp(key)
+                    entry = st.get(fp, {})
+                    if entry.get("state") == "dead":
+                        continue
+                    last = float(entry.get("last_used") or 0)
+                    if now - last >= interval_s:
+                        ok, detail = ping_key(key)
+                        logger.info(f"pixeldrain keep-alive #{idx} ({fp}): ok={ok} ({detail})")
+            except Exception:
+                logger.exception("pixeldrain keep-alive watchdog error")
+            time.sleep(6 * 3600)
+
+    threading.Thread(target=_loop, daemon=True, name="px-keepalive").start()
+    logger.info(f"pixeldrain keep-alive watchdog started (interval={days}d)")
+    return True
+
+
+@app.on_callback_query(filters.regex(r"^pxtest:"))
+@guarded
+def cb_px_keepalive_test(client, cq):
+    keys = KEYS.keys()
+    if not keys:
+        return cq.answer("No PIXELDRAIN_API_KEYS configured.", show_alert=True)
+    cq.answer(f"🧪 Testing {len(keys)} key(s)…")
+    safe_edit(cq, f"🧪 <b>Testing {len(keys)} Pixeldrain key(s)…</b>\n<i>Uploading &amp; deleting a tiny keep-alive file on each account…</i>")
+    results = test_all_keys()
+    lines = [f"🧪 <b>Pixeldrain Key Keep-Alive Report</b> ({len(results)} key(s))", ""]
+    for idx, fp, ok, detail in results:
+        icon = "✅" if ok else "❌"
+        lines.append(f"• <b>#{idx}</b> (<code>{esc(fp)}</code>): {icon} {esc(detail)}")
+    lines.append("")
+    lines.append("<i>Each working key uploaded a tiny test file and deleted it immediately to reset inactivity.</i>")
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔄 Test Again", callback_data="pxtest:0"),
+        InlineKeyboardButton("⬅️ Back to Files", callback_data="pxpg:0"),
+    ]])
+    safe_edit(cq, "\n".join(lines), reply_markup=kb)
+
+
+def _px_header_extra(entries):
+    keys = KEYS.keys()
+    if not keys:
+        return ""
+    st = KEYS.load()
+    now = time.time()
+    counts = {idx: 0 for idx in range(1, len(keys) + 1)}
+    for e in entries:
+        a = e.get("acct")
+        if a in counts:
+            counts[a] += 1
+    parts = []
+    for idx, k in enumerate(keys, 1):
+        info = st.get(KEYS.fp(k), {})
+        if info.get("state") == "dead":
+            badge = "🔴"
+        elif info.get("state") == "full" and info.get("until", 0) > now:
+            badge = "🟡"
+        else:
+            badge = "🟢"
+        parts.append(f"{badge}#{idx} ({counts[idx]})")
+    return "Keys: " + " • ".join(parts)
+
+
 def _px_adapt(f):
     fid = str(f.get("id") or "")
     views = f.get("views")
@@ -328,4 +471,6 @@ _lv.register(
     configured=KEYS.configured,
     not_configured_msg="⚠️ No pixeldrain key configured (<code>PIXELDRAIN_API_KEYS</code>).",
     fetch=_list_all_px_files, adapt=_px_adapt, delete=_delete_px_file,
-    accounts=lambda: len(KEYS.keys()))
+    accounts=lambda: len(KEYS.keys()),
+    header_extra=_px_header_extra,
+    extra_rows=lambda: [[InlineKeyboardButton("🧪 Test / Keep-Alive All Keys", callback_data="pxtest:0")]])

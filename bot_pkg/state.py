@@ -359,12 +359,82 @@ def drop_url_by_task(task_id):
                 del ACTIVE_URLS[k]
 
 def list_cookie_profiles():
-    return [os.path.splitext(f)[0] for f in os.listdir(config.COOKIES_DIR) if f.endswith(".txt")]
+    if not os.path.isdir(config.COOKIES_DIR):
+        return []
+    return sorted(os.path.splitext(f)[0] for f in os.listdir(config.COOKIES_DIR) if f.endswith(".txt"))
 
-def active_cookie_file(chat_id):
-    name = get_prefs(chat_id).get("active_cookie", "global")
-    p = cookie_path(name)
-    return p if os.path.exists(p) else None
+def resolve_cookie_path(chat_id=None, user_id=None):
+    """MLTB-style deterministic Netscape cookies.txt path resolver.
+    Priority:
+      1. Chat active profile: data/cookies/<active>.txt (unless "off"/"none")
+      2. Per-user MLTB profile: data/cookies/<user_id>.txt
+      3. Global profile: data/cookies/global.txt
+      4. Repo-root MLTB file: ./cookies.txt
+      5. First available profile in data/cookies/ (when active == "global")
+    Returns an existing non-empty file path or None."""
+    active = "global"
+    if chat_id is not None:
+        active = (get_prefs(chat_id).get("active_cookie") or "global").strip()
+    if active.lower() in ("none", "off", "disabled"):
+        return None
+
+    candidates = []
+    if active:
+        candidates.append(cookie_path(active))
+    if user_id is not None:
+        candidates.append(cookie_path(str(user_id)))
+    candidates.append(cookie_path("global"))
+    if getattr(config, "ROOT_COOKIES_FILE", None):
+        candidates.append(config.ROOT_COOKIES_FILE)
+    if active == "global":
+        for prof in list_cookie_profiles():
+            candidates.append(cookie_path(prof))
+
+    seen = set()
+    for p in candidates:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                return p
+        except OSError:
+            continue
+    return None
+
+def active_cookie_file(chat_id, user_id=None):
+    return resolve_cookie_path(chat_id=chat_id, user_id=user_id)
+
+def bootstrap_cookies():
+    """Boot-time MLTB cookie setup: normalize root ./cookies.txt if present,
+    and auto-fetch COOKIES_URL / YT_COOKIES_URL into data/cookies/global.txt
+    when configured and missing locally."""
+    root_ck = getattr(config, "ROOT_COOKIES_FILE", None)
+    if root_ck and os.path.isfile(root_ck) and os.path.getsize(root_ck) > 0:
+        ok, st = normalize_cookie_file(root_ck)
+        if ok:
+            logger.info(f"cookies: normalized root cookies.txt ({st['count']} entries)")
+    url = getattr(config, "COOKIES_URL", "")
+    global_ck = cookie_path("global")
+    if url and not os.path.exists(global_ck):
+        try:
+            import requests as _rq
+            r = _rq.get(url, timeout=(15, 30))
+            if r.ok and r.text.strip():
+                norm, st = normalize_cookie_text(r.text)
+                if norm:
+                    os.makedirs(config.COOKIES_DIR, exist_ok=True)
+                    tmp = global_ck + ".tmp"
+                    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(norm)
+                    os.replace(tmp, global_ck)
+                    try:
+                        os.chmod(global_ck, 0o600)
+                    except OSError:
+                        pass
+                    logger.info(f"cookies: fetched global.txt from COOKIES_URL ({st['count']} entries)")
+        except Exception as e:
+            logger.warning(f"cookies: COOKIES_URL fetch failed: {e}")
 
 
 def normalize_cookie_text(raw_text):
@@ -458,55 +528,27 @@ def normalize_cookie_file(path):
     return True, stats
 
 
-def merged_cookie_text(chat_id):
-    """Merge all saved profiles in COOKIES_DIR into one strict Netscape
-    string (WZML-X unified-jar style: tools pick matching domains).
-    The chat's active profile is applied last so it wins on duplicate
-    (domain, name)."""
-    active = get_prefs(chat_id).get("active_cookie", "global")
-    try:
-        names = list_cookie_profiles()
-    except OSError:
-        return None
-    ordered = [n for n in sorted(names) if n != active]
-    if active in names:
-        ordered.append(active)
-    seen = {}
-    for name in ordered:
-        p = cookie_path(name)
-        try:
-            with open(p, "r", encoding="utf-8-sig", errors="replace") as fh:
-                norm, _ = normalize_cookie_text(fh.read())
-        except OSError:
-            continue
-        if not norm:
-            continue
-        for line in norm.splitlines()[1:]:
-            http_only = line.startswith("#HttpOnly_")
-            body = line[len("#HttpOnly_"):] if http_only else line
-            parts = body.split("\t")
-            if len(parts) >= 7:
-                seen[(parts[0], parts[5])] = line
-    if not seen:
-        return None
-    return "# Netscape HTTP Cookie File\n" + "\n".join(seen.values()) + "\n"
-
-
-def has_cookies(chat_id):
-    return bool(merged_cookie_text(chat_id))
+def has_cookies(chat_id, user_id=None):
+    return bool(resolve_cookie_path(chat_id=chat_id, user_id=user_id))
 
 
 @contextlib.contextmanager
-def temp_cookie_file(chat_id, use_cookies=True):
-    """Yield a fresh per-job Netscape cookie file path (0o600, in the
-    system temp dir — OUTSIDE task_dir so LiveDispatcher can never upload
-    it, and the master data/cookies/*.txt is never handed to a tool that
-    writes its jar back), or None if no cookies exist. Always deleted.
-    Real files, never StringIO: yt-dlp truncates/writes back to its
-    cookiefile stream on close, so a second YoutubeDL on the same stream
-    reads a mangled/empty jar ("does not look like a Netscape format")."""
-    text = merged_cookie_text(chat_id) if use_cookies else None
-    if not text:
+def temp_cookie_file(chat_id, use_cookies=True, user_id=None):
+    """Yield a per-job copy of the resolved Netscape cookie file (0o600,
+    in system temp dir) for tools like yt-dlp that write back to their
+    cookiefile on close. For read-only CLI tools (gallery-dl with
+    cookies-update=false, aria2c, wget), pass resolve_cookie_path() directly."""
+    src = resolve_cookie_path(chat_id=chat_id, user_id=user_id) if use_cookies else None
+    if not src:
+        yield None
+        return
+    try:
+        with open(src, "r", encoding="utf-8-sig", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        yield None
+        return
+    if not text.strip():
         yield None
         return
     tf = tempfile.NamedTemporaryFile(

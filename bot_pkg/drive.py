@@ -64,7 +64,7 @@ def get_service(account=None):
         # EVERY chunk (the systematic upload failure). A 300s socket
         # timeout ceiling is then layered on top to kill true dead hangs.
         http = AuthorizedHttp(creds, build_http())
-        http.timeout = 300
+        http.timeout = 60
         srv = build("drive", "v3", http=http, static_discovery=False,
                     cache_discovery=False)
     with _srv_lock:
@@ -503,44 +503,55 @@ def create_folder(name, parent_id, account=None):
         resp = srv.files().create(body=meta, fields="id").execute()
         return resp.get("id")
 
-def get_file_any(file_id):
-    """Like get_file, but also works for a file that isn't ours — just
-    shared with our account, or shared publicly ('anyone with the link').
-    Needed for leeching Drive links a user pastes in that weren't
-    uploaded through this bot."""
-    with _api_lock:
-        srv = get_service()
+def _candidate_accounts(preferred=None):
+    names = []
+    for n in (preferred, state.DEFAULT_ACCOUNT, *config.DRIVE_ACCOUNTS.keys()):
+        if n and n in config.DRIVE_ACCOUNTS and n not in names:
+            names.append(n)
+    return names
+
+def get_file_any(file_id, account=None):
+    """Like get_file, but works for shared/public links and tries the
+    chat's preferred Drive account first, falling back across other
+    configured Drive accounts. Attaches '_account' to the returned dict."""
+    accts = _candidate_accounts(account)
+    if not accts:
+        return None
+    for acct in accts:
+        srv = get_service(acct)
         if not srv:
-            return None
+            continue
         try:
-            return srv.files().get(
+            info = srv.files().get(
                 fileId=file_id, fields="id, name, size, webViewLink, mimeType",
                 supportsAllDrives=True,
             ).execute()
+            if isinstance(info, dict):
+                info["_account"] = acct
+            return info
         except Exception as e:
-            logger.warning(f"Drive get_file_any failed for {file_id}: {e}")
-            return None
+            logger.warning(f"Drive get_file_any[{acct}] failed for {file_id}: {e}")
+    return None
 
-def list_folder_any(folder_id, max_total=20000):
+def list_folder_any(folder_id, max_total=20000, account=None):
     """Like list_folder_full, but for a shared folder that isn't ours."""
     def once():
-        with _api_lock:
-            srv = get_service()
-            if not srv:
-                return []
-            q = f"'{folder_id}' in parents and trashed = false"
-            files, page_token = [], None
-            while True:
-                res = srv.files().list(
-                    q=q, fields="nextPageToken, files(id, name, mimeType, size, webViewLink)",
-                    pageSize=200, orderBy="folder,name_natural", pageToken=page_token,
-                    supportsAllDrives=True, includeItemsFromAllDrives=True,
-                ).execute()
-                files.extend(res.get("files", []))
-                page_token = res.get("nextPageToken")
-                if not page_token or len(files) >= max_total:
-                    break
-            return files[:max_total]
+        srv = get_service(account)
+        if not srv:
+            return []
+        q = f"'{folder_id}' in parents and trashed = false"
+        files, page_token = [], None
+        while True:
+            res = srv.files().list(
+                q=q, fields="nextPageToken, files(id, name, mimeType, size, webViewLink)",
+                pageSize=200, orderBy="folder,name_natural", pageToken=page_token,
+                supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ).execute()
+            files.extend(res.get("files", []))
+            page_token = res.get("nextPageToken")
+            if not page_token or len(files) >= max_total:
+                break
+        return files[:max_total]
     return _with_retry(once)
 
 def download_file_content(file_id, dest_path, task_id=None, mime_type=None, progress_cb=None, account=None):
@@ -562,47 +573,60 @@ def download_file_content(file_id, dest_path, task_id=None, mime_type=None, prog
     # NOTE: the global lock is held only for setup and per-chunk
     # below — holding it for the whole multi-GB fetch used to serialize
     # ALL other Drive traffic (browser, uploads) behind one download.
-    with _api_lock:
-        srv = get_service(account)
+    from googleapiclient.http import MediaIoBaseDownload
+    import httplib2 as _h2
+    import time as _t
+
+    acct_name = account or state.DEFAULT_ACCOUNT or next(iter(config.DRIVE_ACCOUNTS), None)
+    export_map = {
+        "application/vnd.google-apps.document": ("application/pdf", ".pdf"),
+        "application/vnd.google-apps.spreadsheet": (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
+        "application/vnd.google-apps.presentation": (
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"),
+    }
+    is_export = mime_type in export_map
+    if is_export:
+        export_mime, ext = export_map[mime_type]
+        if not dest_path.endswith(ext):
+            dest_path += ext
+
+    def _make_request():
+        srv = get_service(acct_name)
         if not srv:
             raise RuntimeError("Drive isn't configured")
-        from googleapiclient.http import MediaIoBaseDownload
+        if is_export:
+            return srv.files().export_media(fileId=file_id, mimeType=export_mime)
+        return srv.files().get_media(fileId=file_id, supportsAllDrives=True)
 
-        export_map = {
-            "application/vnd.google-apps.document": ("application/pdf", ".pdf"),
-            "application/vnd.google-apps.spreadsheet": (
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"),
-            "application/vnd.google-apps.presentation": (
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation", ".pptx"),
-        }
-        if mime_type in export_map:
-            export_mime, ext = export_map[mime_type]
-            if not dest_path.endswith(ext):
-                dest_path += ext
-            request = srv.files().export_media(fileId=file_id, mimeType=export_mime)
-        else:
-            request = srv.files().get_media(fileId=file_id, supportsAllDrives=True)
-
+    request = _make_request()
     partial = dest_path + ".part"
     try:
         with open(partial, "wb") as fh:
-            # 16MB chunks (was 50MB): googleapiclient buffers the whole
-            # chunk in RAM per next_chunk() call — on the OOM-prone
-            # container the 50MB buffer, stacked on pyrogram + any
-            # overlapping upload, is part of the restart profile.
-            # 16MB resumable chunks are just as fast on normal links.
+            # Each thread has its own thread-local AuthorizedHttp transport from
+            # get_service(), so we do NOT hold the global _api_lock across chunk
+            # network I/O — otherwise a multi-GB Drive download freezes /drive
+            # UI buttons and causes QUERY_ID_INVALID timeouts.
             downloader = MediaIoBaseDownload(fh, request, chunksize=4 * 1024 * 1024)
             done = False
+            transport_fails = 0
             while not done:
                 if task_id and state.is_cancelled(task_id):
                     raise state.CancelledError("cancelled by user")
-                # Per-chunk lock only: one slow download used to serialize
-                # EVERY other Drive call (browser, uploads) behind it for
-                # minutes. The transport object is thread-local (one
-                # service per thread), so locking just the chunk keeps the
-                # heap-corruption invariant without the stall.
-                with _api_lock:
-                    status, done = downloader.next_chunk(num_retries=3)
+                try:
+                    status, done = downloader.next_chunk(num_retries=2)
+                    transport_fails = 0
+                except (_h2.HttpLib2Error, ConnectionError, TimeoutError, OSError) as e:
+                    transport_fails += 1
+                    if transport_fails > 4:
+                        raise
+                    logger.warning(f"Drive download transport glitch #{transport_fails} ({e}) — resetting socket")
+                    with _srv_lock:
+                        _srv_cache.pop((acct_name, threading.get_ident()), None)
+                    _t.sleep(1.5 * transport_fails)
+                    # Rebuild request on a fresh socket while preserving downloader._progress
+                    downloader._request = _make_request()
+                    continue
                 if progress_cb:
                     try:
                         progress_cb(int(getattr(status, "resumable_progress", 0) or 0),

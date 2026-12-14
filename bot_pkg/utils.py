@@ -1,6 +1,6 @@
 import math, time, threading, os, re, zipfile, uuid, hashlib, html as _html
 
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import FloodWait, MessageNotModified, QueryIdInvalid
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import log
@@ -145,10 +145,14 @@ def safe_edit(client_or_query, *args, **kwargs):
             _invalidate_pending_edit(args[0], args[1])
         elif hasattr(client_or_query, "message") and client_or_query.message:
             _invalidate_pending_edit(client_or_query.message.chat.id, client_or_query.message.id)
+        elif hasattr(client_or_query, "chat") and hasattr(client_or_query, "id"):
+            _invalidate_pending_edit(client_or_query.chat.id, client_or_query.id)
     except Exception:
         pass
     try:
-        return client_or_query.edit_message_text(*args, **kwargs)
+        if hasattr(client_or_query, "edit_message_text"):
+            return client_or_query.edit_message_text(*args, **kwargs)
+        return client_or_query.edit_text(*args, **kwargs)
     except MessageNotModified:
         return None
 
@@ -503,6 +507,20 @@ def throttled_edit(client, chat_id, msg_id, text, markup=None, force=False):
         t = threading.Timer(delay, _do, args=(gen,))
         _timers[key] = t
         t.start()
+
+def safe_answer(cq, *args, **kwargs):
+    """Best-effort cq.answer(): ignores QueryIdInvalid when Telegram's
+    ~10s callback window expired during a slow network/API call."""
+    try:
+        return cq.answer(*args, **kwargs)
+    except QueryIdInvalid:
+        return None
+    except Exception as e:
+        if "QUERY_ID_INVALID" in str(e):
+            return None
+        logger.debug(f"cq.answer failed: {e}")
+        return None
+
 
 def safe_send(client, chat_id, text, **kwargs):
     try:

@@ -36,15 +36,21 @@ class Keyring:
 
     # ── credentials ────────────────────────────────────────────────────────
     def keys(self):
-        """Comma/newline separated list from env_var, then any extra vars.
-
-        The singular spellings (`PIXELDRAIN_API_KEY`) are accepted so an older
-        single-key config keeps working.
-        """
+        """Comma/newline/semicolon separated list from env_var, extra vars,
+        and numbered variants (e.g. PIXELDRAIN_API_KEY_1, _2, …)."""
         out = []
-        for var in (self.env_var, *self.extra_env):
+        vars_to_read = [self.env_var, *self.extra_env]
+        for base_var in (self.env_var, *self.extra_env):
+            prefix = base_var.rstrip("S") + "_"
+            numbered = sorted(
+                k for k in os.environ
+                if k.startswith(prefix) and k[len(prefix):].isdigit()
+            )
+            vars_to_read.extend(numbered)
+        for var in dict.fromkeys(vars_to_read):
             raw = os.environ.get(var) or ""
-            out += [k.strip() for k in raw.replace("\n", ",").split(",") if k.strip()]
+            cleaned = raw.replace("\n", ",").replace(";", ",")
+            out += [k.strip() for k in cleaned.split(",") if k.strip()]
         return list(dict.fromkeys(out))
 
     def configured(self):
@@ -118,9 +124,14 @@ class Keyring:
     def mark_good(self, key):
         with _lock:
             st = self.load()
-            st.pop(self.fp(key), None)
+            st[self.fp(key)] = {"state": "ok", "last_used": time.time()}
             st["_last_good"] = key
             self._save(st)
+
+    def last_used(self, key):
+        e = self.load().get(self.fp(key), {})
+        ts = e.get("last_used")
+        return float(ts) if isinstance(ts, (int, float)) else 0.0
 
     def status(self):
         """{fingerprint: state} — for /ua status and debugging."""

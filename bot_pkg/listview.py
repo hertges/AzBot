@@ -45,15 +45,18 @@ def _href(url):
     return html.escape(str(url), quote=True)
 
 
-def render(title, icon, entries, page, prefix, query=None, accounts=1):
+def render(title, icon, entries, page, prefix, query=None, accounts=1,
+           header_extra=None, extra_rows=None):
     """entries: dicts {name,size,url,created,acct,fp,id,extra}. → (text, markup)."""
     total = len(entries)
     pages = max(1, -(-total // PER_PAGE))
     page = min(max(page, 0), pages - 1)
     chunk = entries[page * PER_PAGE:(page + 1) * PER_PAGE]
     head = f"{icon} <b>{esc(title)}</b>\n{total} file(s) • {fmtsz(sum(e['size'] for e in entries))}"
-    if accounts > 1:
-        head += f" • {accounts} accounts"
+    if accounts >= 1:
+        head += f" • 🔑 {accounts} account{'s' if accounts != 1 else ''}"
+    if header_extra:
+        head += f"\n{header_extra}"
     if query:
         head += f"\n🔎 filter: <code>{esc(query)}</code>"
     lines, rows = [head, ""], []
@@ -79,6 +82,9 @@ def render(title, icon, entries, page, prefix, query=None, accounts=1):
         if page < pages - 1:
             nav.append(InlineKeyboardButton("Next ▶", callback_data=f"{prefix}pg:{page + 1}"))
         rows.append(nav)
+    if extra_rows:
+        for r in extra_rows:
+            rows.append(list(r))
     rows.append([InlineKeyboardButton("🔄 Refresh", callback_data=f"{prefix}pg:{page}"),
                  InlineKeyboardButton("📋 Links", callback_data=f"{prefix}links:{page}"),
                  InlineKeyboardButton("✖ Close", callback_data=f"{prefix}close:0")])
@@ -86,7 +92,8 @@ def render(title, icon, entries, page, prefix, query=None, accounts=1):
 
 
 def register(app, guarded, *, prefix, command, auth_filter, title, icon,
-             configured, not_configured_msg, fetch, adapt, delete, accounts):
+             configured, not_configured_msg, fetch, adapt, delete, accounts,
+             header_extra=None, extra_rows=None):
     """Wires `/<command> [search]` + its buttons onto `app`."""
     views = {}                 # (chat, msg) -> {"page", "q", "entries"}
     queries = {}               # chat -> last search text
@@ -102,7 +109,10 @@ def register(app, guarded, *, prefix, command, auth_filter, title, icon,
     def _show(client, chat_id, msg_id, page, q, entries=None):
         if entries is None:
             entries = _load(q)
-        text, kb = render(title, icon, entries, page, prefix, q, accounts())
+        hx = header_extra(entries) if callable(header_extra) else header_extra
+        xr = extra_rows() if callable(extra_rows) else extra_rows
+        text, kb = render(title, icon, entries, page, prefix, q, accounts(),
+                          header_extra=hx, extra_rows=xr)
         pages = max(1, -(-len(entries) // PER_PAGE))
         with lock:
             views[(chat_id, msg_id)] = {"page": min(max(page, 0), pages - 1),

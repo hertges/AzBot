@@ -5,7 +5,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, drive, state, log, uploader
 from .core import app
-from .utils import fmtsz, guarded, safe_edit, esc, new_task_id, throttled_edit, cancel_kb, file_anchor, share_btn
+from .utils import fmtsz, guarded, safe_edit, safe_answer, esc, new_task_id, throttled_edit, cancel_kb, file_anchor, share_btn, progress_line, smooth_speed
 from .handlers_core import Authorized
 
 logger = log.get(__name__)
@@ -109,16 +109,8 @@ def _render(chat_id, page=0):
 
 def _show(chat_id, msg_id, page=0, cq=None):
     text, kb = _render(chat_id, page)
-    if cq:
-        safe_edit(cq, text, reply_markup=kb, disable_web_page_preview=True)
-    else:
-        # plain edit path — used after an early cq.answer(), where the
-        # callback query can no longer carry the edit
-        try:
-            app.edit_message_text(chat_id, msg_id, text, reply_markup=kb,
-                                  disable_web_page_preview=True)
-        except Exception as e:
-            logger.warning(f"drive edit failed: {e}")
+    safe_edit(app, chat_id, msg_id, text, reply_markup=kb,
+              disable_web_page_preview=True)
 
 
 @app.on_message(filters.command("drive") & Authorized)
@@ -299,15 +291,15 @@ def cb_drive_gointo(client, cq):
 @app.on_callback_query(filters.regex(r"^drvopen:"))
 @guarded
 def cb_drive_open(client, cq):
+    safe_answer(cq)
     item_id = cq.data.split(":", 1)[1]
-    f = drive.get_file(item_id, account=_acct(cq.message.chat.id))
-    if not f:
-        return cq.answer("Not found — it may have already been deleted.", show_alert=True)
     chat_id = cq.message.chat.id
+    f = drive.get_file(item_id, account=_acct(chat_id))
+    if not f:
+        return safe_edit(app, chat_id, cq.message.id, "❌ Not found — it may have already been deleted.")
     listing = _get_listing(chat_id, state.get_drive_nav(chat_id)[-1][0])
     text, kb = _item_view(f, item_id, listing=listing)
-    safe_edit(cq, text, reply_markup=kb)
-    cq.answer()
+    safe_edit(app, chat_id, cq.message.id, text, reply_markup=kb)
 
 
 @app.on_callback_query(filters.regex(r"^drvlink:"))
@@ -383,20 +375,20 @@ def cb_drive_send(client, cq):
 @app.on_callback_query(filters.regex(r"^drvback$"))
 @guarded
 def cb_drive_back(client, cq):
-    _show(cq.message.chat.id, cq.message.id, 0, cq=cq)
-    cq.answer()
+    safe_answer(cq)
+    _show(cq.message.chat.id, cq.message.id, 0)
 
 
 @app.on_callback_query(filters.regex(r"^drvdel:"))
 @guarded
 def cb_drive_delete_confirm(client, cq):
+    safe_answer(cq)
     item_id = cq.data.split(":", 1)[1]
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Yes, delete", callback_data=f"drvdelok:{item_id}"),
         InlineKeyboardButton("❌ Cancel", callback_data="drvback"),
     ]])
-    safe_edit(cq, "🗑 Delete this from Drive? This can't be undone.", reply_markup=kb)
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, "🗑 Delete this from Drive? This can't be undone.", reply_markup=kb)
 
 
 @app.on_callback_query(filters.regex(r"^drvdelok:"))
@@ -416,19 +408,19 @@ def cb_drive_delete(client, cq):
 @app.on_callback_query(filters.regex(r"^drvren:"))
 @guarded
 def cb_drive_rename_prompt(client, cq):
+    safe_answer(cq)
     item_id = cq.data.split(":", 1)[1]
     state.set_awaiting_input(cq.message.chat.id, ("drive_rename", _acct(cq.message.chat.id)), item_id)
-    safe_edit(cq, "✏️ Reply with the new name (or wait 2 minutes to cancel).")
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, "✏️ Reply with the new name (or wait 2 minutes to cancel).")
 
 
 @app.on_callback_query(filters.regex(r"^drvnewfolder$"))
 @guarded
 def cb_drive_new_folder_prompt(client, cq):
+    safe_answer(cq)
     folder_id = state.get_drive_nav(cq.message.chat.id)[-1][0]
     state.set_awaiting_input(cq.message.chat.id, "drive_newfolder", folder_id)
-    safe_edit(cq, "📁 Reply with the new folder's name (or wait 2 minutes to cancel).")
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, "📁 Reply with the new folder's name (or wait 2 minutes to cancel).")
 
 
 def handle_drive_rename(client, message, acct, file_id):
@@ -604,9 +596,9 @@ def cb_quick_rename_prompt(client, cq):
 @app.on_callback_query(filters.regex(r"^qcancel$"))
 @guarded
 def cb_quick_cancel(client, cq):
+    safe_answer(cq, "Kept.")
     saved = _card_backup.pop((cq.message.chat.id, cq.message.id), None)
     if saved and saved[0]:
-        safe_edit(cq, saved[0], reply_markup=saved[1], disable_web_page_preview=True)
+        safe_edit(app, cq.message.chat.id, cq.message.id, saved[0], reply_markup=saved[1], disable_web_page_preview=True)
     else:
-        safe_edit(cq, "Cancelled.")
-    cq.answer("Kept.")
+        safe_edit(app, cq.message.chat.id, cq.message.id, "Cancelled.")

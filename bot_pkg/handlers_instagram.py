@@ -5,7 +5,7 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from . import config, state, drive, log
 from .core import app
-from .utils import new_task_id, throttled_edit, autoclean_if_enabled, guarded, safe_edit, esc, fmt_time, topic_root_id
+from .utils import new_task_id, throttled_edit, autoclean_if_enabled, guarded, safe_edit, safe_answer, esc, fmt_time, topic_root_id
 from .dispatcher import LiveDispatcher
 from .handlers_core import Authorized, cancel_kb
 
@@ -244,8 +244,8 @@ def cb_igidx_wipe(client, cq):
 @app.on_callback_query(filters.regex(r"^igidxback$"))
 @guarded
 def cb_igidx_back(client, cq):
+    safe_answer(cq)
     _send_index_manager(cq.message.chat.id, edit_msg=cq.message.id)
-    cq.answer()
 
 
 @app.on_callback_query(filters.regex(r"^igtoggle:"))
@@ -254,9 +254,9 @@ def cb_ig_toggle(client, cq):
     _, token, archive_type = cq.data.split(":", 2)
     s = state.toggle_ig_picker_type(token, archive_type)
     if not s:
-        return cq.answer("This picker expired — send the link again.", show_alert=True)
-    safe_edit(cq, _ig_picker_text(s["username"], s["dest"]), reply_markup=_ig_picker_kb(token))
-    cq.answer()
+        return safe_answer(cq, "This picker expired — send the link again.", show_alert=True)
+    safe_answer(cq)
+    safe_edit(app, cq.message.chat.id, cq.message.id, _ig_picker_text(s["username"], s["dest"]), reply_markup=_ig_picker_kb(token))
 
 
 @app.on_callback_query(filters.regex(r"^igcancel:"))
@@ -331,9 +331,8 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
     os.makedirs(task_dir, exist_ok=True)
     # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
     # the master profile (gallery-dl writes back to its cookie file).
-    import contextlib as _ctx
-    _ck_stack = _ctx.ExitStack()
-    cookie_file = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
+    # MLTB-style direct cookie path (gallery-dl runs with cookies-update=false)
+    cookie_file = state.resolve_cookie_path(chat_id)
     t_start = time.time()
     icon = {"posts": "📸", "stories": "📖", "reels": "🎬",
             "highlights": "⭐", "tagged": "🏷️"}
@@ -629,6 +628,6 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
             # no-op when finalize() already stopped it; on an error exit the
             # watcher thread would otherwise spin forever over a deleted dir
             disp.stop()
-        _ck_stack.close()
+        pass
         state.drop_job(task_id)
         shutil.rmtree(task_dir, ignore_errors=True)

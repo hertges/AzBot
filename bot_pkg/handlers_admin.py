@@ -1,4 +1,4 @@
-import time, shutil, subprocess, threading
+import os, time, shutil, subprocess, threading
 
 from pyrogram import filters
 
@@ -51,7 +51,7 @@ def cmd_stats(client, message):
         f"⚡ Crypto: " + ("<b>native (fast)</b>" if _crypto_ok() else "<i>pure-Python fallback — uploads ~2-3x slower!</i>") + "\n"
         f"⚙️ Active: <code>{len(jobs)}</code> | Queued: <code>{state.task_queue.qsize()}</code>\n"
         f"🧰 Downloaders: <code>{esc(_dl_stack_line())}</code>\n"
-        f"🍪 Cookie profile: <code>{esc(state.get_prefs(message.chat.id).get('active_cookie', 'global'))}</code>\n"
+        f"🍪 Cookie: <code>{esc(state.get_prefs(message.chat.id).get('active_cookie', 'global'))}</code>" + (f" (<code>{esc(os.path.basename(state.resolve_cookie_path(message.chat.id)))}</code>)" if state.resolve_cookie_path(message.chat.id) else " (off)") + "\n"
         f"☁️ Drive accounts: <code>{len(config.DRIVE_ACCOUNTS)}</code>"
         + (f" (this chat: <code>{state.get_drive_account(message.chat.id)}</code>)" if config.DRIVE_ACCOUNTS else "")
         + f"\n🏷 Build: <code>{esc(build_info.build_line())}</code>"
