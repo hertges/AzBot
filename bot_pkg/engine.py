@@ -644,7 +644,7 @@ def _server_name_via_get(url):
 
 
 def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
-                    progress_prefix_fn=None):
+                    progress_prefix_fn=None, probed_name=None):
     """Direct file link — downloaded via aria2c (16 connections) when available,
     with an automatic pure-Python requests streaming fallback when aria2c is
     not installed on the server. Authenticated links get the merged cookie
@@ -654,13 +654,16 @@ def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
     with state.temp_cookie_file(chat_id) as cookie_path:
         return _download_direct_inner(url, chat_id, msg_id, task_id, client,
                                       dest_dir, label, progress_prefix_fn,
-                                      cookie_path)
+                                      cookie_path, probed_name=probed_name)
 
 
 def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
-                           progress_prefix_fn=None, cookie_path=None):
+                           progress_prefix_fn=None, cookie_path=None, probed_name=None):
     os.makedirs(dest_dir, exist_ok=True)
-    fname, _is_direct = probe_direct(url)
+    if probed_name is not None:
+        fname, _is_direct = probed_name, True
+    else:
+        fname, _is_direct = probe_direct(url)
     if fname:
         # Confine to bare basename so hostile Content-Disposition headers can't escape dest_dir
         fname = os.path.basename(fname.replace("\\", "/")).strip() or None

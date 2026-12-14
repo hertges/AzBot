@@ -38,7 +38,7 @@ def deny_admin_only(client, message):
     message.reply_text("🔒 That's an admin-only command.")
 
 
-@app.on_message(filters.command(KNOWN_COMMANDS) & ~Authorized)
+@app.on_message(filters.regex(r"^/(?!id\b|whoami\b|help\b|start\b)\w+") & filters.text & ~Authorized)
 @guarded
 def deny_unauthorized(client, message):
     uid = message.from_user.id if message.from_user else "?"

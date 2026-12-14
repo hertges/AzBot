@@ -67,10 +67,17 @@ GDL_TUNING_ARGS = [
 ]
 # Optional residential/ISP proxy for Instagram only (datacenter IPs are the
 # #1 Cloudflare/IG 403 cause): IG_PROXY=http://user:pass@host:port in .env.
-# gallery-dl's config key is `proxy` under the extractor section.
+# Passed via child process environment (HTTPS_PROXY/HTTP_PROXY) so proxy
+# credentials never appear in /proc/<pid>/cmdline.
 _ig_proxy = os.environ.get("IG_PROXY", "").strip()
-if _ig_proxy:
-    GDL_TUNING_ARGS += ["-o", f"extractor.instagram.proxy={_ig_proxy}"]
+
+def gdl_subprocess_env():
+    if not _ig_proxy:
+        return None
+    env = dict(os.environ)
+    env["HTTPS_PROXY"] = _ig_proxy
+    env["HTTP_PROXY"] = _ig_proxy
+    return env
 # Small pacing gap between archive types (posts → reels → stories → …) so a
 # multi-type run doesn't look like one continuous burst of requests to
 # Instagram — same spirit as the older bot's 1s gap between phases.
@@ -134,6 +141,8 @@ def cmd_ig(client, message):
     if not raw and message.reply_to_message:
         raw = (message.reply_to_message.text or message.reply_to_message.caption or "").strip()
     raw, extra_args = split_dash_args(raw)
+    if extra_args and (not message.from_user or str(message.from_user.id) != config.ADMIN_ID):
+        return message.reply_text("🔒 Passing raw CLI flags after <code>--</code> is restricted to the bot admin.")
     links, _, folder = parse_payload(raw)
     if not links:
         return message.reply_text(
@@ -353,8 +362,15 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
             ic = icon.get(t, "📷")
             if t == current_type:
                 ld = live_disp[0]
-                lines.append(f"{ic} <b>{t.title()}</b>: <code>{len(ld.seen) if ld else 0}</code> ↓ • "
-                             f"<code>{ld.sent if ld else 0}</code> ☁️")
+                if ld:
+                    with ld._scan_lock:
+                        _seen_n = len(ld.seen)
+                    with ld._stats_lock:
+                        _sent_n = ld.sent
+                else:
+                    _seen_n, _sent_n = 0, 0
+                lines.append(f"{ic} <b>{t.title()}</b>: <code>{_seen_n}</code> ↓ • "
+                             f"<code>{_sent_n}</code> ☁️")
             elif st:
                 if st.get("note") and not st["uploaded"]:
                     lines.append(f"{ic} {t.title()}: {esc(st['note'])}")
@@ -363,8 +379,13 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                                  f"<code>{st.get('skipped', 0)}</code> ⏭️ • <code>{st['uploaded']}</code> ☁️")
             else:
                 lines.append(f"{ic} {t.title()}: ⏳")
-        cur_d = len(live_disp[0].seen) if (current_type and live_disp[0]) else 0
-        cur_u = live_disp[0].sent if (current_type and live_disp[0]) else 0
+        if current_type and live_disp[0]:
+            with live_disp[0]._scan_lock:
+                cur_d = len(live_disp[0].seen)
+            with live_disp[0]._stats_lock:
+                cur_u = live_disp[0].sent
+        else:
+            cur_d, cur_u = 0, 0
         lines.append("")
         lines.append(f"Σ <code>{sum(s['downloaded'] for s in per_type.values()) + cur_d}</code> ↓ • "
                      f"☁️ <code>{sum(s['uploaded'] for s in per_type.values()) + cur_u}</code> • "
@@ -432,7 +453,8 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                                       "errors": [], "skipped": 0}
             _edit_live(archive_type, force=True)
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     universal_newlines=True, bufsize=1, start_new_session=True)
+                                     universal_newlines=True, bufsize=1, start_new_session=True,
+                                     env=gdl_subprocess_env())
             state.attach_proc(task_id, proc)
 
             last_activity = [time.time()]

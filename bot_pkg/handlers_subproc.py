@@ -146,6 +146,8 @@ def cmd_subprocess(client, message):
         # reply mode, like /m: `/gallery` as a reply to a message holding links
         raw = message.reply_to_message.text or message.reply_to_message.caption or ""
     raw, extra_args = split_dash_args(raw)
+    if extra_args and (not message.from_user or str(message.from_user.id) != config.ADMIN_ID):
+        return message.reply_text("🔒 Passing raw CLI flags after <code>--</code> is restricted to the bot admin.")
     links, rename, folder = parse_payload(raw)
     if not links:
         return message.reply_text(

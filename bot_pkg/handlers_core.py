@@ -85,10 +85,12 @@ def cmd_id(client, message):
     # Public on purpose: it's how a not-yet-allowed user tells the admin
     # their id, so it must answer before Authorized kicks in.
     u = message.from_user
+    uid_str = str(u.id) if u else "anonymous"
+    allowed = bool(u) and state.is_authorized(u.id)
     message.reply_text(
-        f"🆔 Your id: <code>{u.id}</code>\n"
+        f"🆔 Your id: <code>{uid_str}</code>\n"
         f"This chat: <code>{message.chat.id}</code>\n"
-        f"Access: <b>{'✅ allowed' if state.is_authorized(u.id) else '🚫 not allowed yet'}</b>")
+        f"Access: <b>{'✅ allowed' if allowed else '🚫 not allowed yet'}</b>")
 
 
 @app.on_message(filters.command("help"))
@@ -831,8 +833,10 @@ def cmd_mirror_leech(client, message):
         raw = parts[1].strip()
     elif message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption):
         raw = message.reply_to_message.text or message.reply_to_message.caption
-    # Raw binary flags after a standalone '--' (gallery-dl/wget/aria2c passthrough).
+    # Raw binary flags after a standalone '--' (gallery-dl/wget/aria2c passthrough — admin only).
     raw, extra_cli_args = split_dash_args(raw)
+    if extra_cli_args and not _is_admin(message.from_user):
+        return message.reply_text("🔒 Passing raw CLI flags after <code>--</code> is restricted to the bot admin.")
     # raw yt-dlp format selector: trailing " -f <selector>" (their own -f
     # syntax, verbatim). Consumed here so rename/folder parsing never sees it.
     raw, ytdlp_format = split_ytdlp_format(raw)
@@ -1652,7 +1656,8 @@ def _drive_folder_overview(folder_id):
 
 
 def _download_gdrive_single(client, chat_id, msg_id, task_id, meta, task_dir):
-    fname = meta.get("name", "file")
+    from .utils import safe_filename
+    fname = safe_filename(meta.get("name"), "file")
     fpath = os.path.join(task_dir, fname)
     throttled_edit(client, chat_id, msg_id, f"⬇️ <b>Downloading from Drive…</b>\n<code>{esc(fname)}</code>", markup=cancel_kb(task_id), force=True)
     drive.download_file_content(meta["id"], fpath, task_id=task_id, mime_type=meta.get("mimeType"))
@@ -1675,11 +1680,13 @@ def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_
             if state.is_cancelled(task_id):
                 return
             if f.get("mimeType") == "application/vnd.google-apps.folder":
-                sub = os.path.join(local_dir, f.get("name", "folder"))
+                from .utils import safe_filename
+                sub = os.path.join(local_dir, safe_filename(f.get("name"), "folder"))
                 os.makedirs(sub, exist_ok=True)
                 walk(f["id"], sub, depth + 1)
             else:
-                fname = f.get("name", "?")
+                from .utils import safe_filename
+                fname = safe_filename(f.get("name"), f["id"])
                 expected_total = int(f.get("size") or 0)
 
                 def _dprog(done, ctotal, _n=[0], _fname=fname, _total=expected_total):
@@ -1702,7 +1709,7 @@ def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_
                                    markup=cancel_kb(task_id))
                 try:
                     drive.download_file_content(
-                        f["id"], os.path.join(local_dir, f.get("name", f["id"])),
+                        f["id"], os.path.join(local_dir, fname),
                         task_id=task_id, mime_type=f.get("mimeType"),
                         progress_cb=_dprog)
                 except state.CancelledError:
@@ -1863,7 +1870,8 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                 if task_id in state.ACTIVE_JOBS:
                     state.ACTIVE_JOBS[task_id]["kind"] = "direct"   # /stats truth
             fpath = engine.download_direct(url, chat_id, msg_id, task_id, client, task_dir,
-                                            progress_prefix_fn=progress_prefix_fn)
+                                            progress_prefix_fn=progress_prefix_fn,
+                                            probed_name=probed_name)
             info = None
         else:
             # PLAYLIST (WZML-X style): the yt-dlp info-dict hook is the
@@ -2088,11 +2096,7 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
             throttled_edit(client, chat_id, msg_id, summary, markup=file_kb, force=True)
             autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
         elif file_kb:
-            batch_done_kb = file_kb
-            try:
-                client.edit_message_reply_markup(chat_id, msg_id, reply_markup=batch_done_kb)
-            except Exception as e:
-                logger.warning(f"batch per-link buttons skipped: {e}")
+            throttled_edit(client, chat_id, msg_id, summary, markup=file_kb, force=True)
 
     except engine.CancelledError:
         throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)

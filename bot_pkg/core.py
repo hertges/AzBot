@@ -181,8 +181,7 @@ def start():
         pulled = datastore.restore_all_local()
         if pulled:
             logger.info(f"datastore: restored {', '.join(pulled)}")
-        import importlib
-        importlib.reload(state)
+        state.reload_from_disk()
     except Exception as e:
         logger.warning(f"datastore settings restore skipped: {e}")
     # Telegram-registered Drive accounts (overrides.json) over env ones.

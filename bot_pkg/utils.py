@@ -17,6 +17,16 @@ def esc(s):
     return _html.escape(str(s), quote=False)
 
 
+def safe_filename(name, fallback="file"):
+    """Confines an untrusted filename (Drive metadata, Content-Disposition,
+    URL segment) to a bare basename so path traversal ('../', '/') cannot
+    escape a per-job directory."""
+    if not name:
+        return fallback
+    base = os.path.basename(str(name).replace("\\", "/")).strip()
+    return fallback if base in ("", ".", "..") else base
+
+
 # ── Command payload parsing (WZML-X-style raw/batch support) ────────────
 # Supported in every download command (/m /l /yt /torrent /ig …):
 #   • multiple links separated by whitespace → one job per link (batch)
@@ -470,6 +480,12 @@ def throttled_edit(client, chat_id, msg_id, text, markup=None, force=False):
 
     with _lock:
         now = time.time()
+        if len(_last_edit) > 500:
+            _cutoff = now - 3600
+            for _k in [k for k, ts in _last_edit.items() if ts < _cutoff and k not in _timers]:
+                _last_edit.pop(_k, None)
+                _gen.pop(_k, None)
+                _flood_until.pop(_k, None)
         gap = now - _last_edit.get(key, 0)
         flood_left = _flood_until.get(key, 0) - now
         gen = _gen.get(key, 0) + 1

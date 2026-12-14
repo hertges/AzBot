@@ -71,6 +71,7 @@ class LiveDispatcher:
         self.sent = 0
         self.bytes_sent = 0
         self.errors = []
+        self._stats_lock = threading.Lock()
         self.quality = None   # last video's "WxH • tier • duration" line, shown in the summary
         # BUG (race, group/topic-only): _watch()'s background scan and
         # finalize()'s forced last-chance scan both read/write `self.seen`
@@ -372,8 +373,9 @@ class LiveDispatcher:
                     # album only actually FLUSHES at finalize(): the old
                     # counting-at-flush showed "0/2 sent • 0 B" for the
                     # whole job even though everything was about to go out.
-                    self.sent += 1
-                    self.bytes_sent += fsize
+                    with self._stats_lock:
+                        self.sent += 1
+                        self.bytes_sent += fsize
                     if batch:
                         self._send_album(batch)
                     else:
@@ -430,8 +432,9 @@ class LiveDispatcher:
                                          rename=self.rename, folder=self.folder,
                                          chat_id=self.chat_id, progress_cb=_dprog)
                 logger.info(f"uploaded to Drive: {fpath} -> {link}")
-            self.sent += 1
-            self.bytes_sent += fsize
+            with self._stats_lock:
+                self.sent += 1
+                self.bytes_sent += fsize
             if self.on_sent:
                 try:
                     self.on_sent(fpath, fsize)
@@ -441,7 +444,8 @@ class LiveDispatcher:
             logger.info(f"[{self.task_id}] dispatch upload cancelled")
         except Exception as e:
             logger.warning(f"dispatch upload failed for {fpath}: {e}")
-            self.errors.append(f"{os.path.basename(fpath)}: {e}")
+            with self._stats_lock:
+                self.errors.append(f"{os.path.basename(fpath)}: {e}")
         finally:
             if not keep:
                 try:
@@ -523,11 +527,12 @@ class LiveDispatcher:
                                         caption=cap)
             self._album_sent([(p, fs)])
         except Exception as e:
-            self.errors.append(f"{os.path.basename(p)}: {e}")
-            # Un-count: entries are tallied at buffer time, so a failure
-            # must give its count back or summaries over-report.
-            self.sent -= 1
-            self.bytes_sent -= fs
+            with self._stats_lock:
+                self.errors.append(f"{os.path.basename(p)}: {e}")
+                # Un-count: entries are tallied at buffer time, so a failure
+                # must give its count back or summaries over-report.
+                self.sent -= 1
+                self.bytes_sent -= fs
         finally:
             try:
                 os.remove(p)

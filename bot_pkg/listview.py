@@ -154,9 +154,10 @@ def register(app, guarded, *, prefix, command, auth_filter, title, icon,
             if not urls:
                 return cq.answer("Nothing to copy.", show_alert=True)
             cq.answer("Links sent ↓")
+            from pyrogram.enums import ParseMode
             return client.send_message(chat_id, "\n".join(urls),
                                        reply_to_message_id=msg_id,
-                                       disable_web_page_preview=True, parse_mode=None)
+                                       disable_web_page_preview=True, parse_mode=ParseMode.DISABLED)
         fp, _, fid = arg.partition(":")
         if action == "del":
             e = next((x for x in (view["entries"] or []) if x["id"] == fid), None)

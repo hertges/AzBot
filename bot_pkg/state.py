@@ -28,6 +28,22 @@ def _save_json(path, data):
 _settings = _load_json(config.SETTINGS_FILE, {})
 _allowed_users = set(_load_json(config.USERS_FILE, [config.ADMIN_ID] if config.ADMIN_ID else []))
 _lock = threading.Lock()
+_nav_lock = threading.Lock()
+
+def reload_from_disk():
+    """Reload persisted settings/users in-place without invalidating module-level
+    locks, ACTIVE_JOBS, or task_queue references."""
+    global DEFAULT_ACCOUNT
+    new_settings = _load_json(config.SETTINGS_FILE, {})
+    new_users = set(_load_json(config.USERS_FILE, [config.ADMIN_ID] if config.ADMIN_ID else []))
+    with _lock:
+        _settings.clear()
+        if isinstance(new_settings, dict):
+            _settings.update(new_settings)
+        _allowed_users.clear()
+        _allowed_users.update(new_users)
+    if not DEFAULT_ACCOUNT or DEFAULT_ACCOUNT not in config.DRIVE_ACCOUNTS:
+        DEFAULT_ACCOUNT = next(iter(config.DRIVE_ACCOUNTS), None)
 
 def save_settings():
     with _lock:
@@ -549,8 +565,12 @@ _awaiting_lock = threading.Lock()
 AWAITING_INPUT_TTL = 120
 
 def set_awaiting_input(chat_id, kind, target):
+    now = time.time()
     with _awaiting_lock:
-        _awaiting_input[chat_id] = (kind, target, time.time())
+        if len(_awaiting_input) > 200:
+            for k in [k for k, v in _awaiting_input.items() if now - v[2] > AWAITING_INPUT_TTL]:
+                _awaiting_input.pop(k, None)
+        _awaiting_input[chat_id] = (kind, target, now)
 
 def pop_awaiting_input(chat_id):
     with _awaiting_lock:
@@ -665,33 +685,40 @@ def _drive_root():
     return config.DRIVE_FOLDER_ID or "root"
 
 def get_drive_nav(chat_id):
-    if chat_id not in drive_nav:
-        drive_nav[chat_id] = [(_drive_root(), "🏠 Root")]
-    return drive_nav[chat_id]
+    with _nav_lock:
+        if chat_id not in drive_nav:
+            drive_nav[chat_id] = [(_drive_root(), "🏠 Root")]
+        return list(drive_nav[chat_id])
 
 def push_drive_nav(chat_id, folder_id, name):
-    get_drive_nav(chat_id).append((folder_id, name))
+    with _nav_lock:
+        drive_nav.setdefault(chat_id, [(_drive_root(), "🏠 Root")]).append((folder_id, name))
 
 def pop_drive_nav(chat_id):
-    nav = get_drive_nav(chat_id)
-    if len(nav) > 1:
-        nav.pop()
-    return nav[-1]
+    with _nav_lock:
+        nav = drive_nav.setdefault(chat_id, [(_drive_root(), "🏠 Root")])
+        if len(nav) > 1:
+            nav.pop()
+        return nav[-1]
 
 def reset_drive_nav(chat_id):
-    drive_nav[chat_id] = [(_drive_root(), "🏠 Root")]
+    with _nav_lock:
+        drive_nav[chat_id] = [(_drive_root(), "🏠 Root")]
 
 def get_cached_listing(chat_id, folder_id):
-    c = _drive_listing_cache.get(chat_id)
-    if c and c["folder_id"] == folder_id and time.time() - c["ts"] < DRIVE_LISTING_TTL:
-        return c["files"]
-    return None
+    with _nav_lock:
+        c = _drive_listing_cache.get(chat_id)
+        if c and c["folder_id"] == folder_id and time.time() - c["ts"] < DRIVE_LISTING_TTL:
+            return c["files"]
+        return None
 
 def set_cached_listing(chat_id, folder_id, files):
-    _drive_listing_cache[chat_id] = {"folder_id": folder_id, "files": files, "ts": time.time()}
+    with _nav_lock:
+        _drive_listing_cache[chat_id] = {"folder_id": folder_id, "files": files, "ts": time.time()}
 
 def invalidate_listing(chat_id):
-    _drive_listing_cache.pop(chat_id, None)
+    with _nav_lock:
+        _drive_listing_cache.pop(chat_id, None)
 
 # ── Pending yt-dlp quality picker sessions ──────────────────────────────
 # Keyed by a short token (callback_data has a 64-byte limit, too small for
@@ -701,10 +728,14 @@ _quality_sessions = {}
 QUALITY_SESSION_TTL = 600
 
 def new_quality_session(url, dest, zip_output, reply_to, file_anchor=None):
+    now = time.time()
+    if len(_quality_sessions) > 100:
+        for k in [k for k, v in _quality_sessions.items() if now - v["ts"] > QUALITY_SESSION_TTL]:
+            _quality_sessions.pop(k, None)
     token = uuid.uuid4().hex[:10]
     _quality_sessions[token] = {
         "url": url, "dest": dest, "zip_output": zip_output,
-        "reply_to": reply_to, "file_anchor": file_anchor, "ts": time.time(),
+        "reply_to": reply_to, "file_anchor": file_anchor, "ts": now,
     }
     return token
 
@@ -795,10 +826,14 @@ _ig_picker_sessions = {}
 IG_PICKER_TTL = 600
 
 def new_ig_picker_session(username, dest, default_selected=("stories",)):
+    now = time.time()
+    if len(_ig_picker_sessions) > 100:
+        for k in [k for k, v in _ig_picker_sessions.items() if now - v["ts"] > IG_PICKER_TTL]:
+            _ig_picker_sessions.pop(k, None)
     token = uuid.uuid4().hex[:10]
     _ig_picker_sessions[token] = {
         "username": username, "dest": dest,
-        "selected": set(default_selected), "ts": time.time(),
+        "selected": set(default_selected), "ts": now,
     }
     return token
 

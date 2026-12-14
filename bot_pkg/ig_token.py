@@ -36,6 +36,7 @@ CHECK_EVERY_S = 6 * 3600     # how often the watchdog looks
 
 _lock = threading.Lock()
 _started = False
+_cache = {"path": None, "mtime": None, "data": {}}
 
 def _days(n):
     n = int(round(n))
@@ -53,9 +54,14 @@ STATUS = {
 
 def _load():
     try:
+        st = os.stat(STORE)
+        if _cache["path"] == STORE and _cache["mtime"] == st.st_mtime:
+            return dict(_cache["data"])
         with open(STORE) as f:
             d = json.load(f)
-            return d if isinstance(d, dict) else {}
+            d = d if isinstance(d, dict) else {}
+        _cache.update(path=STORE, mtime=st.st_mtime, data=d)
+        return dict(d)
     except Exception:
         return {}
 
@@ -68,6 +74,10 @@ def _save(d):
             json.dump(d, f)
         os.replace(tmp, STORE)
         os.chmod(STORE, 0o600)
+        try:
+            _cache.update(path=STORE, mtime=os.stat(STORE).st_mtime, data=dict(d))
+        except OSError:
+            _cache["mtime"] = None
     except Exception as e:
         logger.warning(f"ig_token: couldn't save token: {e}")
 

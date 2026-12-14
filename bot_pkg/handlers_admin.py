@@ -132,14 +132,22 @@ def _legacy_sh(client, message):
     msg = message.reply_text(f"⚙️ Running…\n<code>{esc(shell_cmd[:100])}</code>")
 
     def _run():
+        import os, signal
+        proc = None
         try:
-            result = subprocess.run(shell_cmd, shell=True, capture_output=True,
-                                     text=True, timeout=SHELL_TIMEOUT_S)
-            out = ((result.stdout or "") + (result.stderr or "")).strip() or "(no output)"
+            proc = subprocess.Popen(shell_cmd, shell=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            out_raw, _ = proc.communicate(timeout=SHELL_TIMEOUT_S)
+            out = (out_raw or "").strip() or "(no output)"
             if len(out) > 3800:
                 out = out[-3800:]
             safe_edit(client, message.chat.id, msg.id, f"<pre>{esc(out)}</pre>")
         except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    proc.kill()
             safe_edit(client, message.chat.id, msg.id, "❌ Timed out.")
         except Exception as e:
             safe_edit(client, message.chat.id, msg.id, f"❌ <code>{esc(e)}</code>")

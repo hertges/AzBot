@@ -63,7 +63,7 @@ def _clean(text):
 
 
 def _is_admin_user(user_id):
-    return bool(config.ADMIN_ID) and str(user_id) == config.ADMIN_ID
+    return bool(config.ADMIN_ID) and bool(user_id) and str(user_id) == config.ADMIN_ID
 
 
 def _descendant_pgids(root_pid):
@@ -414,7 +414,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shctrlc$"))
     @guarded
     def sh_ctrl_c_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.get(cq.message.chat.id)
@@ -426,7 +426,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shup$"))
     @guarded
     def sh_up_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.get(cq.message.chat.id)
@@ -438,7 +438,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shdown$"))
     @guarded
     def sh_down_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.get(cq.message.chat.id)
@@ -450,7 +450,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shtab$"))
     @guarded
     def sh_tab_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.get(cq.message.chat.id)
@@ -462,7 +462,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shbs$"))
     @guarded
     def sh_bs_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.get(cq.message.chat.id)
@@ -479,7 +479,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shenter$"))
     @guarded
     def sh_enter_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.get(cq.message.chat.id)
@@ -492,7 +492,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @guarded
     def sh_cd_cb(client, cq):
         """Ctrl+D on an empty line ends the shell (like typing exit)."""
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.pop(cq.message.chat.id, None)
@@ -509,7 +509,7 @@ def register_shell_handlers(app, AdminOnly, guarded, on_one_shot):
     @app.on_callback_query(filters.regex(r"^shexit$"))
     @guarded
     def sh_exit_cb(client, cq):
-        if not _is_admin_user(cq.from_user.id):
+        if not cq.from_user or not _is_admin_user(cq.from_user.id):
             return cq.answer("Admin only.", show_alert=True)
         with _sess_lock:
             sess = SESSIONS.pop(cq.message.chat.id, None)

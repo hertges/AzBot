@@ -35,7 +35,7 @@ def _account():
 
 
 def _folder_by_name(srv, name, parent_id):
-    safe = name.replace("'", "\\'")   # module-level drive import (see top) — no local re-import here
+    safe = drive.escape_q(name)   # module-level drive import (see top) — no local re-import here
     with drive.api_locked():
         q = (f"name = '{safe}' and mimeType = 'application/vnd.google-apps.folder' "
              f"and '{parent_id}' in parents and trashed = false")
@@ -95,7 +95,7 @@ def _upload_inner(local_path, rel_path):
             if not pid:
                 return False
             # overwrite if a file with this name already exists in that folder
-            safe = os.path.basename(rel_path).replace("'", "\\'")
+            safe = drive.escape_q(os.path.basename(rel_path))
             q = (f"name = '{safe}' and '{pid}' in parents and trashed = false")
             res = srv.files().list(q=q, fields="files(id)", pageSize=1).execute()
             existing = res.get("files", [])
@@ -173,7 +173,7 @@ def _download(remote_name, folder_id, local_path):
             srv = drive.get_service(_account())
             if not srv:
                 return False
-            safe = remote_name.replace("'", "\\'")
+            safe = drive.escape_q(remote_name)
             q = f"name = '{safe}' and '{folder_id}' in parents and trashed = false"
             res = srv.files().list(q=q, fields="files(id)", pageSize=1).execute()
             files = res.get("files", [])
@@ -226,7 +226,7 @@ def delete_remote_index(chat_id, basename):
             folder = _ensure_path("indexes")
             if not srv or not folder:
                 return False
-            safe = basename.replace("'", "\\'")
+            safe = drive.escape_q(basename)
             q = f"name = '{safe}' and '{folder}' in parents and trashed = false"
             res = srv.files().list(q=q, fields="files(id)", pageSize=10).execute()
             n = 0
@@ -326,7 +326,7 @@ def delete_remote_datafile(rel_path):
             folder = _ensure_path(d) if d else _ensure_path("")
             if not srv or not folder:
                 return False
-            safe = os.path.basename(rel_path).replace("'", "\\'")
+            safe = drive.escape_q(os.path.basename(rel_path))
             q = f"name = '{safe}' and '{folder}' in parents and trashed = false"
             res = srv.files().list(q=q, fields="files(id)", pageSize=5).execute()
             n = 0

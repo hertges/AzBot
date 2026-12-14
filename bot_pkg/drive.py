@@ -14,6 +14,10 @@ CancelledError = state.CancelledError
 _srv_cache = {}
 _srv_lock = threading.Lock()
 
+def escape_q(val):
+    """Escape backslashes and single quotes for Google Drive API search queries."""
+    return str(val).replace("\\", "\\\\").replace("'", "\\'")
+
 def enabled():
     from . import rclone_driver
     return bool(config.DRIVE_ACCOUNTS) or rclone_driver.available()
@@ -147,7 +151,7 @@ def ensure_folder(name, chat_id=None, account=None):
 
 def _find_file(srv, name):
     with _api_lock:
-        safe_name = name.replace("'", "\\'")
+        safe_name = escape_q(name)
         q = f"name = '{safe_name}' and trashed = false"
         res = srv.files().list(q=q, fields="files(id, name)", pageSize=1).execute()
         files = res.get("files", [])
@@ -207,7 +211,7 @@ def list_files(query_extra=None, page_size=20, account=None):
         return res.get("files", [])
 
 def search_files(name_contains, page_size=20, account=None):
-    safe = name_contains.replace("'", "\\'")
+    safe = escape_q(name_contains)
     return list_files(query_extra=f"name contains '{safe}'", page_size=page_size, account=account)
 
 # Drive uploads: process-wide semaphore (see config.DRIVE_UPLOAD_CONCURRENCY).
@@ -539,7 +543,7 @@ def list_folder_any(folder_id, max_total=20000):
             return files[:max_total]
     return _with_retry(once)
 
-def download_file_content(file_id, dest_path, task_id=None, mime_type=None, progress_cb=None):
+def download_file_content(file_id, dest_path, task_id=None, mime_type=None, progress_cb=None, account=None):
     """Downloads a Drive file's actual bytes to dest_path via the API
     (using our own OAuth credentials — much more reliable than yt-dlp's
     anonymous GoogleDrive extractor, which frequently 400s on ordinary
@@ -559,7 +563,7 @@ def download_file_content(file_id, dest_path, task_id=None, mime_type=None, prog
     # below — holding it for the whole multi-GB fetch used to serialize
     # ALL other Drive traffic (browser, uploads) behind one download.
     with _api_lock:
-        srv = get_service()
+        srv = get_service(account)
         if not srv:
             raise RuntimeError("Drive isn't configured")
         from googleapiclient.http import MediaIoBaseDownload

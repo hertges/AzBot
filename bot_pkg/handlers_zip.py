@@ -349,6 +349,8 @@ def _safe_extract_zip(src, dest_dir, max_entries=100000):
         if total + config.MIN_FREE_MB * 1024 * 1024 > free_b:
             raise RuntimeError(f"archive blocked: unpacks to {fmtsz(total)} with {fmtsz(free_b)} free")
         for info in infos:
+            if info.create_system == 3 and ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise RuntimeError(f"archive blocked: symlink entry {info.filename[:80]}")
             target = os.path.realpath(os.path.join(base, info.filename.replace("\\", "/").lstrip("/")))
             if target != base and not target.startswith(base + os.sep):
                 raise RuntimeError(f"archive blocked: unsafe entry {info.filename[:80]}")
@@ -551,14 +553,18 @@ def cb_zip_multi_split(client, cq):
         mb = int(cq.data.split(":", 1)[1])
     except (ValueError, IndexError):
         return cq.answer("Bad size.", show_alert=True)
-    sess["split_bytes"] = max(10, min(2000, mb)) * 1024 * 1024
+    with state._zip_multi_lock:
+        sess["split_bytes"] = max(10, min(2000, mb)) * 1024 * 1024
+        n_items = len(sess["sources"])
+        tot_b = sess["bytes"]
+        sb = sess["split_bytes"]
     cq.answer(f"✂️ Split parts at {mb} MB")
     throttled_edit(
         client, chat_id, sess["status_id"],
         f"🗜 <b>Zip-multi</b> — collecting…\n\n"
-        f"📥 <b>{len(sess['sources'])}</b> item(s) collected • {fmtsz(sess['bytes'])}\n"
+        f"📥 <b>{n_items}</b> item(s) collected • {fmtsz(tot_b)}\n"
         f"✂️ Telegram parts will be <code>{mb} MB</code>",
-        markup=_zm_kb(sess["split_bytes"]), force=True,
+        markup=_zm_kb(sb), force=True,
     )
 
 
@@ -625,8 +631,8 @@ def cmd_unzip(client, message):
         return status
 
     from .utils import parse_payload
-    links, rename, folder = parse_payload(message.text.split(maxsplit=1)[1]
-                                          if len(message.text.split(maxsplit=1)) > 1 else "")
+    _raw_cmd = (message.text or message.caption or "").split(maxsplit=1)
+    links, rename, folder = parse_payload(_raw_cmd[1] if len(_raw_cmd) > 1 else "")
     reply = message.reply_to_message
     if not reply and message.document:
         reply = message      # `/unzip` typed as the caption of the archive itself
@@ -1233,7 +1239,8 @@ def run_unzip_drive_job(client, chat_id, msg_id, drive_folder_id, task_id, reply
             throttled_edit(client, chat_id, msg_id,
                            f"⬇️ Part {i}/{len(ordered_names)} from Drive…\n<code>{esc(nm)}</code>",
                            markup=cancel_kb(task_id), force=True)
-            local = os.path.join(task_dir, nm)
+            from .utils import safe_filename
+            local = os.path.join(task_dir, safe_filename(nm, f"part_{i:03d}"))
             drive.download_file_content(f["id"], local,
                                         task_id=task_id, mime_type=f.get("mimeType"))
             want = int(f.get("size") or 0)
@@ -1299,7 +1306,8 @@ def cmd_zipmulti(client, message):
     dest = "drive" if message.command[0] == "zipmultim" else "telegram"
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured — use <code>/zipmulti</code> instead.")
-    raw = (message.text or message.caption or "").split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    _parts = (message.text or message.caption or "").split(maxsplit=1)
+    raw = _parts[1] if len(_parts) > 1 else ""
     from .utils import split_size_arg
     raw, _sb = split_size_arg(raw)
     links, rename, folder = parse_payload(raw)
@@ -1328,7 +1336,8 @@ def cmd_zip(client, message):
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured — use <code>/zipl</code> to get the archive here.")
 
-    raw = (message.text or message.caption or "").split(maxsplit=1)[1] if len(message.text.split(maxsplit=1)) > 1 else ""
+    _parts = (message.text or message.caption or "").split(maxsplit=1)
+    raw = _parts[1] if len(_parts) > 1 else ""
     from .utils import split_size_arg
     raw, _sb = split_size_arg(raw)
     if _sb:
