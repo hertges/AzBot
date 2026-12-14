@@ -312,46 +312,20 @@ def cmd_px(client, message):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _pxlist_render():
-    """(text, markup-or-None) for /pxlist and its refresh after a delete:
-    newest files across ALL keys, one 🗑 button per file."""
-    files = _list_all_px_files()[:10]
-    if not files:
-        return "📂 Nothing on any pixeldrain account yet.", None
-    lines = ["📂 <b>pixeldrain — newest files (all accounts)</b>"]
-    rows = []
-    for f in files:
-        fid = str(f.get("id") or "")
-        name = f.get("name") or "file"
-        size = f.get("size") or 0
-        if fid:
-            lines.append(f"• [#{f.get('_acct', '?')}] <a href=\"https://pixeldrain.com/u/{fid}\">{esc(name)}</a> — {fmtsz(size)}")
-            rows.append([InlineKeyboardButton(
-                f"🗑 #{f.get('_acct', '?')} {name[:28]}",
-                callback_data=f"pxdel:{f.get('_fp', '')}:{fid}")])
-        else:
-            lines.append(f"• [#{f.get('_acct', '?')}] {esc(name)} — {fmtsz(size)}")
-    return "\n".join(lines), (InlineKeyboardMarkup(rows) if rows else None)
+def _px_adapt(f):
+    fid = str(f.get("id") or "")
+    views = f.get("views")
+    return {"name": f.get("name") or "file", "size": int(f.get("size") or 0),
+            "url": f"https://pixeldrain.com/u/{fid}", "created": f.get("date_upload"),
+            "acct": f.get("_acct", "?"), "fp": f.get("_fp", ""), "id": fid,
+            "extra": f"👁 {views}" if views else ""}
 
 
-@app.on_message(filters.command("pxlist") & Authorized)
-@guarded
-def cmd_pxlist(client, message):
-    if not KEYS.configured():
-        return message.reply_text("⚠️ No pixeldrain key configured (<code>PIXELDRAIN_API_KEYS</code>).")
-    text, kb = _pxlist_render()
-    message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
-
-
-@app.on_callback_query(filters.regex(r"^pxdel:"))
-@guarded
-def cb_px_delete(client, cq):
-    parts = cq.data.split(":", 2)
-    if len(parts) < 3:
-        return cq.answer("Bad button.", show_alert=True)
-    _, fp, fid = parts
-    ok = _delete_px_file(fid, fp or None)
-    cq.answer("🗑 Deleted." if ok else "❌ Couldn't delete that file.", show_alert=not ok)
-    if ok:
-        text, kb = _pxlist_render()
-        safe_edit(client, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
+from . import listview as _lv
+_lv.register(
+    app, guarded, prefix="px", command="pxlist", auth_filter=Authorized,
+    title="pixeldrain files", icon="📂",
+    configured=KEYS.configured,
+    not_configured_msg="⚠️ No pixeldrain key configured (<code>PIXELDRAIN_API_KEYS</code>).",
+    fetch=_list_all_px_files, adapt=_px_adapt, delete=_delete_px_file,
+    accounts=lambda: len(KEYS.keys()))

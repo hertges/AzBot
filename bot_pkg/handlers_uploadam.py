@@ -446,43 +446,19 @@ def cmd_ua(client, message):
     return _start_fetch(client, message, url, name_hint, status)
 
 
-def _ualist_render():
-    """(text, markup-or-None) for /ualist and its refresh after a delete:
-    newest files across ALL tokens, one 🗑 button per file."""
-    files = _all_root_files()[:10]
-    if not files:
-        return "📂 Nothing in any upload.am account root yet.", None
-    lines = ["📂 <b>upload.am — newest in root (all accounts)</b>"]
-    rows = []
-    for f in files:
-        name, size, link = _describe(f)
-        lines.append(f"• [#{f.get('_acct', '?')}] <a href=\"{link}\">{esc(name)}</a> — {fmtsz(size)}")
-        if f.get("uuid"):
-            rows.append([InlineKeyboardButton(
-                f"🗑 #{f.get('_acct', '?')} {name[:28]}",
-                callback_data=f"uadel:{f.get('_fp', '')}:{f['uuid']}")])
-    lines.append("\n<i>Free plan: files are deleted 30 days after the last download.</i>")
-    return "\n".join(lines), (InlineKeyboardMarkup(rows) if rows else None)
+def _ua_adapt(f):
+    name, size, link = _describe(f)
+    return {"name": name, "size": int(size or 0), "url": link,
+            "created": f.get("created_at"), "acct": f.get("_acct", "?"),
+            "fp": f.get("_fp", ""), "id": str(f.get("uuid") or ""),
+            "extra": ""}
 
 
-@app.on_message(filters.command("ualist") & Authorized)
-@guarded
-def cmd_ualist(client, message):
-    if not KEYS.configured():
-        return message.reply_text("⚠️ No upload.am token configured (<code>UA_TOKENS</code>).")
-    text, kb = _ualist_render()
-    message.reply_text(text, reply_markup=kb, disable_web_page_preview=True)
-
-
-@app.on_callback_query(filters.regex(r"^uadel:"))
-@guarded
-def cb_ua_delete(client, cq):
-    parts = cq.data.split(":", 2)
-    if len(parts) < 3:
-        return cq.answer("Bad button.", show_alert=True)
-    _, fp, uid = parts
-    ok = _delete_ua_file(uid, fp or None)
-    cq.answer("🗑 Deleted." if ok else "❌ Couldn't delete that file.", show_alert=not ok)
-    if ok:
-        text, kb = _ualist_render()
-        safe_edit(client, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
+from . import listview as _lv
+_lv.register(
+    app, guarded, prefix="ua", command="ualist", auth_filter=Authorized,
+    title="upload.am files (free plan: deleted 30 days after last download)", icon="📂",
+    configured=KEYS.configured,
+    not_configured_msg="⚠️ No upload.am token configured (<code>UA_TOKENS</code>).",
+    fetch=_all_root_files, adapt=_ua_adapt, delete=_delete_ua_file,
+    accounts=lambda: len(KEYS.keys()))

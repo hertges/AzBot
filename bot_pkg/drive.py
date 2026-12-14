@@ -217,6 +217,7 @@ def search_files(name_contains, page_size=20, account=None):
 # uploaded simultaneously). Default 1 = strictly serial; the download side
 # keeps running regardless, so a not-yet-uploaded backlog accumulates on
 # disk until each file's turn (deleted the moment ITS upload completes).
+_INHERIT_UNSUPPORTED = False
 _UPLOAD_SEMA = threading.Semaphore(max(1, config.DRIVE_UPLOAD_CONCURRENCY))
 
 
@@ -359,7 +360,8 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
         except Exception as e:
             logger.warning(f"Drive permission set failed for {response.get('id')}: {e}")
     _now_public = _pub_ok or is_public(response)
-    if not make_public and _now_public:
+    global _INHERIT_UNSUPPORTED
+    if not make_public and _now_public and not _INHERIT_UNSUPPORTED:
         # The parent folder is shared "anyone" and the file inherited it —
         # try to cut inheritance (works where the account may; silently
         # skipped otherwise, and the card then honestly shows 🔒 Make private).
@@ -370,7 +372,11 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
                                    supportsAllDrives=True).execute()
             _now_public = False
         except Exception as e:
-            logger.info(f"Drive: couldn't disable inherited sharing ({str(e)[:80]}) — file keeps parent's access")
+            # Normal on My Drive / editor-only shared folders. Remember it so the
+            # remaining files of a batch don't each burn a failing API call.
+            _INHERIT_UNSUPPORTED = True
+            logger.info("Drive: this account can't cut inherited sharing (parent folder is "
+                        "shared) — files keep the folder's access; use 🔒 Make private per file")
     link = response.get("webViewLink") or f"https://drive.google.com/file/d/{response['id']}/view"
     logger.info(f"Drive[{acct}] upload done — {fpath} -> {link}")
     return {"id": response["id"], "link": link, "public": _now_public}

@@ -40,11 +40,18 @@ def _save_file(data):
     os.makedirs(os.path.dirname(tmp), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
+    try:
+        with open(TOKENS_FILE, "rb") as fh:
+            unchanged = fh.read() == open(tmp, "rb").read()
+    except OSError:
+        unchanged = False
     os.replace(tmp, TOKENS_FILE)
     try:
         os.chmod(TOKENS_FILE, 0o600)
     except OSError:
         pass
+    if unchanged:
+        return                      # identical content — no Drive upload
     try:
         threading.Thread(
             target=datastore.push_datafile,
@@ -85,6 +92,11 @@ def is_saved_account(name):
 
 
 def save_account(name, token_obj):
+    # Never persist (and never mirror to Drive) a token that can't log in:
+    # a refresh/login that ended with an empty access_token used to overwrite
+    # a good saved account with junk and push that junk to AzBotData/.
+    if not getattr(token_obj, "access_token", None) and not isinstance(token_obj, str):
+        raise RuntimeError("Seedr gave an empty access_token — nothing was saved.")
     safe = re.sub(r"[^a-z0-9_-]", "", (name or "").lower()) or f"acc{int(time.time()) % 10000}"
     b64 = token_obj.to_base64() if hasattr(token_obj, "to_base64") else str(token_obj)
     with _lock:
@@ -115,8 +127,11 @@ def _client_for(name):
     tok = Token.from_base64(tok_str) if not tok_str.lstrip().startswith("{") else Token.from_json(tok_str)
 
     def _on_refresh(new_tok):
-        if is_saved_account(name):
-            save_account(name, new_tok)
+        if is_saved_account(name) and getattr(new_tok, "access_token", None):
+            try:
+                save_account(name, new_tok)
+            except Exception as e:
+                logger.warning(f"seedr: not saving refreshed token for '{name}': {e}")
 
     c = Seedr(token=tok, on_token_refresh=_on_refresh)
     # If the token lacks an access_token or it became invalid/empty, refresh now
@@ -177,14 +192,18 @@ def finish_device_login(device_code, name, wait=0):
         if isinstance(data, dict):
             err = str(data.get("error") or data.get("error_description") or "")
         last = err or f"HTTP {r.status_code}, no access_token in reply"
+        raw = str(data)[:160] if data else f"HTTP {r.status_code} (empty body)"
+        logger.info(f"seedr authorize reply: {raw}")
         low = last.lower()
         pending = (not err) or "pending" in low or "slow_down" in low
         if not pending:
             raise RuntimeError(f"Seedr refused the code: {last}. Run /seedrlogin again for a fresh code.")
         if time.time() >= deadline:
             raise SeedrPending(
-                "Seedr hasn't approved this code yet — open seedr.cc/devices, enter the code "
-                "exactly as shown, then tap the button again.")
+                "Seedr hasn't approved this code yet — open seedr.cc/devices (logged in to the "
+                "account you want), enter the code exactly as shown, then tap the button again. "
+                f"Seedr replied: {raw}. If it keeps saying this, run /seedrlogin for a fresh code "
+                "or use /seedrlogin email password name.")
         time.sleep(3)
     tok = Token(access_token=data["access_token"],
                 refresh_token=data.get("refresh_token"), device_code=device_code)
