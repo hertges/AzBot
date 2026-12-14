@@ -13,6 +13,8 @@ CancelledError = state.CancelledError
 # concurrent chats can use different accounts safely.
 _srv_cache = {}
 _srv_lock = threading.Lock()
+_tok_cache = {}   # account_name -> (access_token, expires_at_ts)
+_tok_lock = threading.Lock()
 
 def escape_q(val):
     """Escape backslashes and single quotes for Google Drive API search queries."""
@@ -29,6 +31,82 @@ def enabled():
 # Sevalla. Serializing all Drive API traffic trades a little throughput
 # for not dying mid-job.
 _api_lock = threading.RLock()
+
+
+def get_access_token(account=None, force_refresh=False):
+    """Returns a fresh OAuth2 Bearer access token for `account` (cached
+    in memory until 120s before expiry). Used by high-speed Drive
+    downloads (aria2c / requests streaming) instead of slow httplib2."""
+    import time as _t
+    name = account or state.DEFAULT_ACCOUNT or next(iter(config.DRIVE_ACCOUNTS), None)
+    if not name or name not in config.DRIVE_ACCOUNTS:
+        return None
+    now = _t.time()
+    if not force_refresh:
+        with _tok_lock:
+            cached = _tok_cache.get(name)
+            if cached and cached[1] - 120 > now:
+                return cached[0]
+    import requests as _rq
+    a = config.DRIVE_ACCOUNTS[name]
+    r = _rq.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": a["client_id"],
+            "client_secret": a["client_secret"],
+            "refresh_token": a["refresh_token"],
+            "grant_type": "refresh_token",
+        },
+        timeout=(15, 25),
+    )
+    r.raise_for_status()
+    d = r.json()
+    tok = d.get("access_token")
+    if not tok:
+        raise RuntimeError(f"OAuth refresh returned no access_token for {name}")
+    exp = now + int(d.get("expires_in") or 3600)
+    with _tok_lock:
+        _tok_cache[name] = (tok, exp)
+    return tok
+
+
+def copy_file(file_id, rename=None, folder=None, chat_id=None, account=None, orig_name=None):
+    """Server-side Drive-to-Drive copy (0 bytes local bandwidth/disk,
+    finishes in <1s). Returns {"id", "link", "name", "public"} or None."""
+    acct = account or state.get_drive_account(chat_id)
+    srv = get_service(acct)
+    if not srv:
+        return None
+    meta = {}
+    if rename:
+        base = orig_name or ""
+        ext = os.path.splitext(base)[1]
+        rn = rename.strip()
+        if ext and not rn.lower().endswith(ext.lower()):
+            rn += ext
+        meta["name"] = rn
+    if folder:
+        pid = ensure_folder(folder, chat_id=chat_id, account=acct)
+        if pid:
+            meta["parents"] = [pid]
+    elif config.DRIVE_FOLDER_ID:
+        meta["parents"] = [config.DRIVE_FOLDER_ID]
+    with _api_lock:
+        resp = srv.files().copy(
+            fileId=file_id,
+            body=meta,
+            supportsAllDrives=True,
+            fields="id, name, size, webViewLink, permissions(id,type)",
+        ).execute()
+    link = resp.get("webViewLink") or f"https://drive.google.com/file/d/{resp['id']}/view"
+    logger.info(f"Drive[{acct}] server-side copy done — {file_id} -> {link}")
+    return {
+        "id": resp["id"],
+        "name": resp.get("name") or meta.get("name") or orig_name or "file",
+        "size": int(resp.get("size") or 0),
+        "link": link,
+        "public": is_public(resp),
+    }
 
 
 def get_service(account=None):
@@ -573,11 +651,15 @@ def download_file_content(file_id, dest_path, task_id=None, mime_type=None, prog
     # NOTE: the global lock is held only for setup and per-chunk
     # below — holding it for the whole multi-GB fetch used to serialize
     # ALL other Drive traffic (browser, uploads) behind one download.
-    from googleapiclient.http import MediaIoBaseDownload
-    import httplib2 as _h2
+    import shutil as _shutil
+    import subprocess as _sp
     import time as _t
+    import requests as _rq
 
     acct_name = account or state.DEFAULT_ACCOUNT or next(iter(config.DRIVE_ACCOUNTS), None)
+    if not acct_name or acct_name not in config.DRIVE_ACCOUNTS:
+        raise RuntimeError("Drive isn't configured")
+
     export_map = {
         "application/vnd.google-apps.document": ("application/pdf", ".pdf"),
         "application/vnd.google-apps.spreadsheet": (
@@ -591,49 +673,107 @@ def download_file_content(file_id, dest_path, task_id=None, mime_type=None, prog
         if not dest_path.endswith(ext):
             dest_path += ext
 
-    def _make_request():
-        srv = get_service(acct_name)
-        if not srv:
-            raise RuntimeError("Drive isn't configured")
-        if is_export:
-            return srv.files().export_media(fileId=file_id, mimeType=export_mime)
-        return srv.files().get_media(fileId=file_id, supportsAllDrives=True)
-
-    request = _make_request()
     partial = dest_path + ".part"
-    try:
-        with open(partial, "wb") as fh:
-            # Each thread has its own thread-local AuthorizedHttp transport from
-            # get_service(), so we do NOT hold the global _api_lock across chunk
-            # network I/O — otherwise a multi-GB Drive download freezes /drive
-            # UI buttons and causes QUERY_ID_INVALID timeouts.
-            downloader = MediaIoBaseDownload(fh, request, chunksize=4 * 1024 * 1024)
-            done = False
-            transport_fails = 0
-            while not done:
+    os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
+
+    # ── Fast Path A: Multi-connection aria2c for regular Drive files ──
+    # MediaIoBaseDownload (httplib2 sequential 4MB range requests) stalls
+    # around ~200 KB/s. aria2c with 8 parallel connections & Bearer token
+    # fed via stdin (--input-file=- so token never leaks in /proc/cmdline)
+    # achieves full line speed with minimal RAM.
+    if not is_export and _shutil.which("aria2c"):
+        try:
+            tok = get_access_token(acct_name)
+            dl_url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true"
+            part_dir = os.path.dirname(partial) or "."
+            part_name = os.path.basename(partial)
+            inp = f"{dl_url}\n  header=Authorization: Bearer {tok}\n  out={part_name}\n"
+            proc = _sp.Popen(
+                [
+                    "aria2c", "-x", "8", "-s", "8", "-k", "1M",
+                    "--summary-interval=1", "--file-allocation=none",
+                    "--allow-overwrite=true", "--auto-file-renaming=false",
+                    "--connect-timeout=20", "--timeout=45", "--max-tries=4",
+                    "-d", part_dir, "--input-file=-",
+                ],
+                stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.STDOUT,
+                universal_newlines=True, bufsize=1, start_new_session=True,
+            )
+            if task_id:
+                state.attach_proc(task_id, proc)
+            try:
+                proc.stdin.write(inp)
+                proc.stdin.close()
+            except OSError:
+                pass
+            from . import engine as _eng
+            for line in iter(proc.stdout.readline, ""):
                 if task_id and state.is_cancelled(task_id):
+                    proc.terminate()
                     raise state.CancelledError("cancelled by user")
-                try:
-                    status, done = downloader.next_chunk(num_retries=2)
-                    transport_fails = 0
-                except (_h2.HttpLib2Error, ConnectionError, TimeoutError, OSError) as e:
-                    transport_fails += 1
-                    if transport_fails > 4:
-                        raise
-                    logger.warning(f"Drive download transport glitch #{transport_fails} ({e}) — resetting socket")
-                    with _srv_lock:
-                        _srv_cache.pop((acct_name, threading.get_ident()), None)
-                    _t.sleep(1.5 * transport_fails)
-                    # Rebuild request on a fresh socket while preserving downloader._progress
-                    downloader._request = _make_request()
-                    continue
                 if progress_cb:
-                    try:
-                        progress_cb(int(getattr(status, "resumable_progress", 0) or 0),
-                                    int(getattr(downloader, "total_size", 0) or 0))
-                    except Exception:
-                        pass
-        os.replace(partial, dest_path)
+                    m = _eng.ARIA2_PROGRESS_RE.search(line)
+                    if m:
+                        try:
+                            done_b = int(_eng._parse_aria2_size(m.group(1)))
+                            tot_b = int(_eng._parse_aria2_size(m.group(2)))
+                            progress_cb(done_b, tot_b)
+                        except Exception:
+                            pass
+            proc.wait()
+            if task_id and state.is_cancelled(task_id):
+                raise state.CancelledError("cancelled by user")
+            if proc.returncode == 0 and os.path.exists(partial) and os.path.getsize(partial) > 0:
+                os.replace(partial, dest_path)
+                return dest_path
+            logger.warning(f"Drive aria2c exited {proc.returncode} for {file_id} — falling back to requests stream")
+        except state.CancelledError:
+            try:
+                os.remove(partial)
+            except OSError:
+                pass
+            raise
+        except Exception as e:
+            logger.warning(f"Drive aria2c path failed ({e}) — falling back to requests stream")
+        for _rm in (partial, partial + ".aria2"):
+            try:
+                if os.path.exists(_rm):
+                    os.remove(_rm)
+            except OSError:
+                pass
+
+    # ── Fast Path B: Continuous requests streaming (urllib3 keep-alive) ──
+    # Much faster than httplib2 MediaIoBaseDownload and handles both regular
+    # media and Google Docs/Sheets/Slides exports smoothly in 1MB chunks.
+    try:
+        for attempt in range(2):
+            tok = get_access_token(acct_name, force_refresh=(attempt > 0))
+            if is_export:
+                from urllib.parse import quote as _quote
+                dl_url = f"https://www.googleapis.com/drive/v3/files/{file_id}/export?mimeType={_quote(export_mime, safe='')}"
+            else:
+                dl_url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true"
+            with _rq.get(dl_url, headers={"Authorization": f"Bearer {tok}"}, stream=True, timeout=(20, 60)) as r:
+                if r.status_code == 401 and attempt == 0:
+                    continue
+                r.raise_for_status()
+                tot_b = int(r.headers.get("content-length") or 0)
+                done_b = 0
+                with open(partial, "wb") as fh:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if task_id and state.is_cancelled(task_id):
+                            raise state.CancelledError("cancelled by user")
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        done_b += len(chunk)
+                        if progress_cb:
+                            try:
+                                progress_cb(done_b, tot_b)
+                            except Exception:
+                                pass
+                os.replace(partial, dest_path)
+                return dest_path
     except BaseException:
         try:
             os.remove(partial)

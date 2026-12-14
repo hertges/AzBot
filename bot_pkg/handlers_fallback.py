@@ -18,12 +18,12 @@ KNOWN_COMMANDS = [
     "cookie", "settings", "setname", "drive", "drivesearch", "drivelist",
     "driveaccounts", "drivelogin", "addaccount",
     "stats", "clean", "cancel", "cancelall", "ca", "sh", "shell", "shc", "shexit", "shq",
-    "igtoken", "tokenup", "tokenpaste", "rclone", "gdmlinks",
+    "igtoken", "tokenup", "tokenpaste", "rclone", "gdlconf", "gdmlinks",
     "allow", "ban",
 ]
 ADMIN_COMMANDS = ["allow", "ban", "cancelall", "ca",
                   "shc", "shexit", "shq", "drivelogin", "addaccount",
-                  "tokenup", "tokenpaste", "igtoken", "seedrlogin"]
+                  "tokenup", "tokenpaste", "igtoken", "seedrlogin", "gdlconf"]
 
 # These only ever run *after* every real command handler above has had its
 # shot (Pyrogram tries handlers in registration order within a group and

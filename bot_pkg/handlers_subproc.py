@@ -7,7 +7,7 @@ from . import config, state, drive, uploader, log
 from .core import app
 from .utils import bar, throttled_edit, new_task_id, zip_dir, fmtsz, fmt_time, autoclean_if_enabled, guarded, esc, split_dash_args, file_anchor, done_kb as mk_kb
 from .dispatcher import LiveDispatcher
-from .handlers_core import Authorized, cancel_kb
+from .handlers_core import Authorized, AdminOnly, cancel_kb
 
 logger = log.get(__name__)
 
@@ -47,6 +47,97 @@ def _bt_trackers():
     return _TRACKER_CACHE["val"]
 
 
+_YTDLP_PREFER_HOSTS = (
+    "youtube.com", "youtu.be", "music.youtube.com",
+    "vimeo.com", "dailymotion.com", "twitch.tv", "clips.twitch.tv",
+    "soundcloud.com", "bilibili.com", "nicovideo.jp",
+    "streamable.com", "rumble.com", "odysee.com", "tiktok.com",
+    "facebook.com", "fb.watch",
+)
+
+def is_gallery_dl_url(url):
+    """True when gallery-dl has a dedicated (non-generic) extractor for `url`
+    and the host isn't better served by yt-dlp (YouTube/TikTok/Twitch/etc.)."""
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if any(host == h or host.endswith("." + h) for h in _YTDLP_PREFER_HOSTS):
+            return False
+        if host in ("drive.google.com", "drive.usercontent.google.com", "docs.google.com"):
+            return False
+    except Exception:
+        return False
+    try:
+        from gallery_dl import extractor as _gdl_ext
+        ext = _gdl_ext.find(url)
+        if ext is None:
+            return False
+        cat = (getattr(ext, "category", "") or "").lower()
+        return bool(cat) and cat not in ("generic", "directlink", "recursive", "oauth", "noop")
+    except Exception:
+        return False
+
+
+def _gdl_env_for(url):
+    try:
+        from .handlers_instagram import gdl_subprocess_env
+        if "instagram.com" in (url or "").lower():
+            return gdl_subprocess_env()
+    except Exception:
+        pass
+    return None
+
+
+@app.on_message(filters.command("gdlconf") & AdminOnly)
+@guarded
+def cmd_gdlconf(client, message):
+    """Upload or inspect gallery-dl.conf (anasty17 MLTB style), mirrored to Drive."""
+    from . import datastore
+    doc_msg = message if message.document else (
+        message.reply_to_message if (message.reply_to_message and message.reply_to_message.document) else None
+    )
+    if doc_msg:
+        import json as _j
+        tmp = config.GDL_CONFIG_FILE + ".tmp"
+        client.download_media(doc_msg, file_name=tmp)
+        try:
+            with open(tmp, encoding="utf-8-sig") as fh:
+                parsed = _j.load(fh)
+            if not isinstance(parsed, dict):
+                raise ValueError("gallery-dl.conf must be a JSON object")
+            os.replace(tmp, config.GDL_CONFIG_FILE)
+            try:
+                os.chmod(config.GDL_CONFIG_FILE, 0o600)
+            except OSError:
+                pass
+            try:
+                datastore.push_datafile(config.GDL_CONFIG_FILE, "gallery-dl.conf")
+            except Exception:
+                pass
+            return message.reply_text(
+                f"✅ <b>gallery-dl.conf saved &amp; mirrored to Drive!</b>\n"
+                f"Sections: <code>{esc(', '.join(sorted(parsed.keys())))}</code>"
+            )
+        except Exception as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return message.reply_text(f"❌ Invalid JSON in gallery-dl.conf: <code>{esc(str(e)[:200])}</code>")
+    cfg = state.resolve_gdl_config()
+    status = f"<code>{esc(os.path.relpath(cfg, config._BASE_DIR))}</code>" if cfg else "<i>none</i>"
+    message.reply_text(
+        "🖼 <b>gallery-dl Config (MLTB-style)</b>\n\n"
+        f"Active config: {status}\n"
+        f"Env overrides (<code>GALLERY_DL_OPTIONS</code>): <code>{len(config.GALLERY_DL_OPTIONS)}</code> key(s)\n\n"
+        "Reply to a <code>gallery-dl.conf</code> JSON file with <code>/gdlconf</code> to install it."
+    )
+
+
 def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
     if cmd == "torrent":
         # WZML-X-style BT tuning: DHT (persisted across runs so the routing
@@ -80,12 +171,18 @@ def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
         args.append(url)
         return args
     if cmd == "gallery":
+        import json as _j
         from .handlers_instagram import GDL_TUNING_ARGS
-        args = ["gallery-dl", "--dest", task_dir] + list(GDL_TUNING_ARGS)
+        args = ["gallery-dl", "--dest", task_dir]
+        gdl_cfg = state.resolve_gdl_config()
+        if gdl_cfg:
+            args += ["--config", gdl_cfg]
+        args += list(GDL_TUNING_ARGS)
+        # Apply MLTB-style GALLERY_DL_OPTIONS env overrides
+        for k, v in (config.GALLERY_DL_OPTIONS or {}).items():
+            val_s = _j.dumps(v) if isinstance(v, (bool, int, float, list, dict)) else str(v)
+            args += ["-o", f"{k}={val_s}"]
         if cookie_file:
-            # cookies-update=false: gallery-dl must not write its jar back
-            # (the per-job temp file would survive anyway, but suppress the
-            # write so a stripped session can't poison the in-job file).
             args += ["--cookies", cookie_file, "-o", "extractor.cookies-update=false"]
         if extra_args:
             args += list(extra_args)
@@ -116,7 +213,7 @@ def _parse_aria2_error(lines):
             if "cloudflare" in low or "challenge" in low:
                 return line.strip()[:180]
     for line in lines:
-        if "HttpError" in line or "ChallengeError" in line:
+        if any(k in line for k in ("AuthRequired", "AuthenticationError", "HttpError", "ChallengeError", "NotFoundError")):
             return line.strip()[:180]
         m = re.search(r"status=(\d{3})", line)
         if m:
@@ -221,9 +318,8 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
     # system-temp 0o600 file, never the master profile (tools write their
     # jar back) and never inside task_dir (dispatcher would upload it).
     # Cookies apply to ALL THREE tools incl. torrent (--load-cookies).
-    # MLTB-style direct cookie path: gallery-dl (-o extractor.cookies-update=false),
-    # aria2c (--load-cookies), and wget (--load-cookies) all read it without mutating.
-    cookie_file = state.resolve_cookie_path(chat_id)
+    # MLTB-style domain-aware direct cookie path (read-only for gallery-dl/aria2c/wget)
+    cookie_file = state.resolve_cookie_path(chat_id, url=url)
     # per-URL download-archive ledger (IG-index mechanism, generic): mounted
     # by _build_args for gallery jobs; mirrored to Drive after the run so it
     # survives redeploys — re-running the same URL fetches only NEW items.
@@ -301,7 +397,8 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             throttled_edit(client, chat_id, msg_id, f"⬇️ <code>/{esc(cmd)}</code>…\n<code>{esc(url[:60])}</code>",
                            markup=cancel_kb(task_id), force=True)
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     universal_newlines=True, bufsize=1, start_new_session=True)
+                                     universal_newlines=True, bufsize=1, start_new_session=True,
+                                     env=_gdl_env_for(url) if cmd == "gallery" else None)
             state.attach_proc(task_id, proc)
 
             last_activity = [time.time()]
@@ -427,6 +524,10 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
 
             proc.wait()
             logger.info(f"[{task_id}] /{cmd} process exited with code {proc.returncode}")
+            if proc.returncode != 0 and full_log:
+                _err_preview = " | ".join(ln for ln in full_log[-8:] if ln.strip())[:400]
+                if _err_preview:
+                    logger.warning(f"[{task_id}] /{cmd} error output: {_err_preview}")
 
             if stalled.is_set():
                 if disp:
@@ -580,10 +681,20 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                     "<code>-- --download-archive /tmp/fresh.db</code> to the command.",
                     force=True,
                 )
+            hint = ""
+            low_tail = log_tail.lower()
+            if "simpcity" in (url or "").lower() and ("authrequired" in low_tail or "logged-in" in low_tail or "403" in low_tail):
+                hint = (
+                    "\n💡 <b>SimpCity tip:</b> Export cookies while logged in with "
+                    "<b>Stay logged in</b> checked (must include <code>ogaddgmetaprof_user</code>), "
+                    "then upload via <code>/cookie simpcity</code>."
+                )
+            elif "authrequired" in low_tail or "authenticationerror" in low_tail:
+                hint = "\n💡 Site requires login cookies — upload a Netscape <code>cookies.txt</code> via <code>/cookie &lt;site&gt;</code>."
             return throttled_edit(
                 client, chat_id, msg_id,
                 "❌ Nothing downloaded.\n" + (f"<code>{esc(err)}</code>\n" if err else "") +
-                f"<pre>{esc(log_tail[-1500:])}</pre>",
+                f"<pre>{esc(log_tail[-1200:])}</pre>{hint}",
                 force=True,
             )
 

@@ -135,7 +135,11 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None):
     # IG_PROXY for that same IG-only path. Requires curl-cffi installed.
     if impersonate:
         if _curl_cffi_available():
-            opts["impersonate"] = impersonate
+            try:
+                from yt_dlp.networking.impersonate import ImpersonateTarget
+                opts["impersonate"] = ImpersonateTarget.from_str(impersonate) if isinstance(impersonate, str) else impersonate
+            except Exception:
+                opts["impersonate"] = impersonate
         else:
             logger.debug("impersonation requested but curl-cffi missing — continuing without")
         _igp = os.environ.get("IG_PROXY", "").strip()
@@ -154,21 +158,26 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None):
     return opts
 
 def probe(url, chat_id, use_cookies=True):
-    """Lightweight metadata-only probe, no download.
-
-    Probing must NOT inherit the "format" selector from _ydl_base_opts:
-    extract_info(download=False) still validates the selector against the
-    format table, and a restricted table (cookie profile, SABR/PO-token
-    checks) makes yt-dlp raise "Requested format is not available" before
-    the caller can inspect/retry the table. Dropping the selector (and
-    tolerating an empty table) lets probe_qualities decide what to do."""
-    with state.temp_cookie_file(chat_id, use_cookies=use_cookies) as ck_path:
+    """Lightweight metadata-only probe, no download (MLTB style + auto 403 impersonation)."""
+    with state.temp_cookie_file(chat_id, use_cookies=use_cookies, url=url) as ck_path:
         opts = _ydl_base_opts(chat_id, "%(id)s.%(ext)s", cookie_path=ck_path)
         opts.pop("format", None)
         opts["skip_download"] = True
         opts["ignore_no_formats_error"] = True
-        with YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False)
+        try:
+            with YoutubeDL(opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        except Exception as e:
+            low = str(e).lower()
+            if _curl_cffi_available() and ("403" in low or "cloudflare" in low or "impersonat" in low):
+                logger.info(f"yt-dlp probe 403/CF — retrying with chrome impersonation: {url}")
+                opts2 = _ydl_base_opts(chat_id, "%(id)s.%(ext)s", impersonate="chrome", cookie_path=ck_path)
+                opts2.pop("format", None)
+                opts2["skip_download"] = True
+                opts2["ignore_no_formats_error"] = True
+                with YoutubeDL(opts2) as ydl2:
+                    return ydl2.extract_info(url, download=False)
+            raise
 
 # ── WZML-X-style format listing ──────────────────────────────────────────
 # WZML-X never guesses resolution buckets: it extracts the REAL format table
@@ -345,7 +354,7 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
     # extraction (both re-read it from byte 0 — a real file, never a
     # StringIO that yt-dlp's write-back would mangle for the second run).
     _ck_stack = contextlib.ExitStack()
-    _ck = _ck_stack.enter_context(state.temp_cookie_file(chat_id))
+    _ck = _ck_stack.enter_context(state.temp_cookie_file(chat_id, url=url))
     opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate, cookie_path=_ck)
 
     if format_selector == "audio":
@@ -469,26 +478,41 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
         except CancelledError:
             raise
         except Exception as e:
-            # A cookie profile can pin yt-dlp to a client whose format
-            # table lacks the requested selector ("Requested format is
-            # not available") — the same wall probe_qualities retries
-            # around. One cookie-less retry; a user-picked selector is
-            # kept, the default widens to bv*+ba/best.
-            if not (opts.get("cookiefile")
-                    and "format is not available" in str(e).lower()):
+            low = str(e).lower()
+            if not opts.get("impersonate") and _curl_cffi_available() and (
+                "403" in low or "cloudflare" in low or "challenge" in low or "impersonat" in low
+            ):
+                logger.warning(f"[{task_id}] yt-dlp 403/CF — retrying with chrome TLS impersonation")
+                try:
+                    from yt_dlp.networking.impersonate import ImpersonateTarget
+                    opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+                except Exception:
+                    opts["impersonate"] = "chrome"
+                with YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            elif opts.get("cookiefile") and "format is not available" in low:
+                logger.warning(f"[{task_id}] format unavailable with cookie — retrying without cookies")
+                opts.pop("cookiefile", None)
+                if not format_selector:
+                    opts["format"] = "bv*+ba/best"
+                with YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            else:
                 raise
-            logger.warning(f"[{task_id}] format unavailable with cookie — retrying without cookies")
-            opts.pop("cookiefile", None)
-            if not format_selector:
-                opts["format"] = "bv*+ba/best"
-            with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
     except CancelledError:
         logger.info(f"[{task_id}] yt-dlp download cancelled")
         raise
     except Exception as e:
         logger.warning(f"[{task_id}] yt-dlp download failed — {e}")
-        raise DownloadError(str(e))
+        err_s = str(e)
+        low = err_s.lower()
+        if "sign in to confirm" in low or "cookies are no longer valid" in low:
+            err_s = (
+                "YouTube rejected the session (bot check / expired or browser-rotated cookies). "
+                "Export fresh cookies from an Incognito/Private window, close that window "
+                "immediately so YouTube doesn't rotate them, and upload with /cookie."
+            )
+        raise DownloadError(err_s)
     finally:
         _ck_stack.close()
 
@@ -649,7 +673,7 @@ def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
     with an automatic pure-Python requests streaming fallback when aria2c is
     not installed on the server. Uses the resolved MLTB cookies.txt directly
     (read-only) on both aria2c (--load-cookies) and requests (MozillaCookieJar)."""
-    cookie_path = state.resolve_cookie_path(chat_id)
+    cookie_path = state.resolve_cookie_path(chat_id, url=url)
     return _download_direct_inner(url, chat_id, msg_id, task_id, client,
                                   dest_dir, label, progress_prefix_fn,
                                   cookie_path, probed_name=probed_name)

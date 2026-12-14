@@ -363,14 +363,41 @@ def list_cookie_profiles():
         return []
     return sorted(os.path.splitext(f)[0] for f in os.listdir(config.COOKIES_DIR) if f.endswith(".txt"))
 
-def resolve_cookie_path(chat_id=None, user_id=None):
-    """MLTB-style deterministic Netscape cookies.txt path resolver.
+def _cookie_file_matches_host(path, host):
+    """True when Netscape cookie file `path` holds at least one entry for `host`."""
+    if not host:
+        return False
+    host = host.lower().lstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif line.startswith("#"):
+                    continue
+                dom = line.split("\t", 1)[0].strip().lower().lstrip(".")
+                if dom and (host == dom or host.endswith("." + dom) or dom.endswith("." + host)):
+                    return True
+    except OSError:
+        pass
+    return False
+
+def resolve_cookie_path(chat_id=None, user_id=None, url=None):
+    """MLTB-style deterministic + domain-aware Netscape cookies.txt resolver.
     Priority:
-      1. Chat active profile: data/cookies/<active>.txt (unless "off"/"none")
-      2. Per-user MLTB profile: data/cookies/<user_id>.txt
-      3. Global profile: data/cookies/global.txt
-      4. Repo-root MLTB file: ./cookies.txt
-      5. First available profile in data/cookies/ (when active == "global")
+      0. If active profile is "off"/"none" -> None
+      1. When `url` is supplied: first existing cookie file whose entries
+         actually match `url`'s domain (checking active -> user_id ->
+         global -> root ./cookies.txt -> all other profiles in data/cookies/),
+         so separate YouTube / Instagram / SimpCity cookie files work
+         automatically without manual switching.
+      2. Fallback MLTB order: active -> <user_id>.txt -> global.txt ->
+         repo-root ./cookies.txt -> first profile in data/cookies/.
     Returns an existing non-empty file path or None."""
     active = "global"
     if chat_id is not None:
@@ -378,32 +405,63 @@ def resolve_cookie_path(chat_id=None, user_id=None):
     if active.lower() in ("none", "off", "disabled"):
         return None
 
-    candidates = []
+    primary = []
     if active:
-        candidates.append(cookie_path(active))
+        primary.append(cookie_path(active))
     if user_id is not None:
-        candidates.append(cookie_path(str(user_id)))
-    candidates.append(cookie_path("global"))
+        primary.append(cookie_path(str(user_id)))
+    primary.append(cookie_path("global"))
     if getattr(config, "ROOT_COOKIES_FILE", None):
-        candidates.append(config.ROOT_COOKIES_FILE)
-    if active == "global":
-        for prof in list_cookie_profiles():
-            candidates.append(cookie_path(prof))
+        primary.append(config.ROOT_COOKIES_FILE)
 
+    all_candidates = list(primary) + [cookie_path(prof) for prof in list_cookie_profiles()]
+    existing = []
     seen = set()
-    for p in candidates:
+    for p in all_candidates:
         if not p or p in seen:
             continue
         seen.add(p)
         try:
             if os.path.isfile(p) and os.path.getsize(p) > 0:
+                existing.append(p)
+        except OSError:
+            continue
+    if not existing:
+        return None
+
+    if url:
+        try:
+            from urllib.parse import urlparse
+            host = (urlparse(url).hostname or "").lower()
+        except Exception:
+            host = ""
+        if host:
+            # Treat youtu.be as youtube.com for cookie matching
+            match_hosts = [host]
+            if host == "youtu.be":
+                match_hosts.append("youtube.com")
+            for p in existing:
+                if any(_cookie_file_matches_host(p, h) for h in match_hosts):
+                    return p
+
+    # Fallback to MLTB priority order
+    for p in primary:
+        if p in existing:
+            return p
+    return existing[0] if active == "global" else None
+
+def active_cookie_file(chat_id, user_id=None, url=None):
+    return resolve_cookie_path(chat_id=chat_id, user_id=user_id, url=url)
+
+def resolve_gdl_config():
+    """Returns data/gallery-dl.conf or repo-root gallery-dl.conf if present."""
+    for p in (getattr(config, "GDL_CONFIG_FILE", None), getattr(config, "ROOT_GDL_CONFIG", None)):
+        try:
+            if p and os.path.isfile(p) and os.path.getsize(p) > 0:
                 return p
         except OSError:
             continue
     return None
-
-def active_cookie_file(chat_id, user_id=None):
-    return resolve_cookie_path(chat_id=chat_id, user_id=user_id)
 
 def bootstrap_cookies():
     """Boot-time MLTB cookie setup: normalize root ./cookies.txt if present,
@@ -533,12 +591,12 @@ def has_cookies(chat_id, user_id=None):
 
 
 @contextlib.contextmanager
-def temp_cookie_file(chat_id, use_cookies=True, user_id=None):
+def temp_cookie_file(chat_id, use_cookies=True, user_id=None, url=None):
     """Yield a per-job copy of the resolved Netscape cookie file (0o600,
     in system temp dir) for tools like yt-dlp that write back to their
     cookiefile on close. For read-only CLI tools (gallery-dl with
     cookies-update=false, aria2c, wget), pass resolve_cookie_path() directly."""
-    src = resolve_cookie_path(chat_id=chat_id, user_id=user_id) if use_cookies else None
+    src = resolve_cookie_path(chat_id=chat_id, user_id=user_id, url=url) if use_cookies else None
     if not src:
         yield None
         return

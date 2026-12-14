@@ -58,6 +58,7 @@ GDL_TUNING_ARGS = [
     # old hardcoded Chrome/125 UA (a stale UA over a Python TLS stack is a
     # fingerprint mismatch Cloudflare/IG reject with 403 despite cookies).
     # NOTE the option name is `browser`, NOT `browser-impersonation`.
+    "-o", "extractor.browser=chrome",
     "-o", "extractor.instagram.browser=chrome",
     # Never let gallery-dl write its (possibly stripped) jar back anywhere.
     "-o", "extractor.cookies-update=false",
@@ -332,7 +333,7 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
     # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
     # the master profile (gallery-dl writes back to its cookie file).
     # MLTB-style direct cookie path (gallery-dl runs with cookies-update=false)
-    cookie_file = state.resolve_cookie_path(chat_id)
+    cookie_file = state.resolve_cookie_path(chat_id, url="https://www.instagram.com/")
     t_start = time.time()
     icon = {"posts": "📸", "stories": "📖", "reels": "🎬",
             "highlights": "⭐", "tagged": "🏷️"}

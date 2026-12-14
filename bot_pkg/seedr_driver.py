@@ -35,7 +35,7 @@ def _load_file():
         return {}
 
 
-def _save_file(data):
+def _save_file(data, sync_drive=False):
     tmp = TOKENS_FILE + ".tmp"
     os.makedirs(os.path.dirname(tmp), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -52,6 +52,12 @@ def _save_file(data):
         pass
     if unchanged:
         return                      # identical content — no Drive upload
+    if sync_drive:
+        try:
+            datastore.push_datafile(TOKENS_FILE, "seedr_tokens.json")
+            return
+        except Exception as e:
+            logger.warning(f"seedr: sync Drive push failed: {e}")
     try:
         threading.Thread(
             target=datastore.push_datafile,
@@ -102,7 +108,7 @@ def save_account(name, token_obj):
     with _lock:
         d = _load_file()
         d[safe] = b64
-        _save_file(d)
+        _save_file(d, sync_drive=True)
     logger.info(f"seedr: saved account '{safe}'")
     return safe
 
@@ -113,7 +119,7 @@ def remove_account(name):
         if name not in d:
             return False
         del d[name]
-        _save_file(d)
+        _save_file(d, sync_drive=True)
     logger.info(f"seedr: removed account '{name}'")
     return True
 
@@ -165,49 +171,63 @@ class SeedrPending(RuntimeError):
     """The device code hasn't been approved on seedr.cc yet (keep waiting)."""
 
 
-def finish_device_login(device_code, name, wait=0):
-    """Exchanges an approved device code for a token and saves the account.
-
-    ONE direct request to Seedr's authorize endpoint (seedrcc's own
-    from_device_code() + refresh_token() fired it twice per tap, and a code
-    can be consumed by the first call), with every answer interpreted:
-    pending → SeedrPending (optionally polled for `wait` seconds), real
-    errors → their text, success → verified + saved.
-    """
+def poll_device_once(device_code):
+    """Single non-blocking poll of Seedr's device authorize endpoint.
+    Returns Token on approval, None while still pending, or raises RuntimeError
+    on terminal errors (expired/denied)."""
     import requests
     Seedr, Token = _import_seedrcc()
+    r = requests.get(
+        "https://www.seedr.cc/api/device/authorize",
+        params={"device_code": device_code, "client_id": "seedr_xbmc"},
+        timeout=20,
+    )
+    try:
+        data = r.json() if r.content else {}
+    except ValueError:
+        data = {}
+    if isinstance(data, dict) and data.get("access_token"):
+        return Token(
+            access_token=data["access_token"],
+            refresh_token=data.get("refresh_token"),
+            device_code=device_code,
+        )
+    err = ""
+    if isinstance(data, dict):
+        err = str(data.get("error") or data.get("error_description") or "")
+    raw = str(data)[:160] if data else f"HTTP {r.status_code} (empty body)"
+    logger.info(f"seedr authorize reply: {raw}")
+    low = err.lower()
+    pending = (not err) or "pending" in low or "slow_down" in low
+    if not pending:
+        raise RuntimeError(f"Seedr refused the code: {err}. Run /seedrlogin again for a fresh code.")
+    return None
+
+
+def finish_device_login(device_code, name, wait=0):
+    """Exchanges an approved device code for a token and saves the account."""
+    Seedr, _ = _import_seedrcc()
     deadline = time.time() + max(0, wait)
-    data, last = {}, ""
+    tok = None
     while True:
-        r = requests.get("https://www.seedr.cc/api/device/authorize",
-                         params={"device_code": device_code, "client_id": "seedr_xbmc"},
-                         timeout=20)
-        try:
-            data = r.json() if r.content else {}
-        except ValueError:
-            data = {}
-        if isinstance(data, dict) and data.get("access_token"):
+        tok = poll_device_once(device_code)
+        if tok is not None:
             break
-        err = ""
-        if isinstance(data, dict):
-            err = str(data.get("error") or data.get("error_description") or "")
-        last = err or f"HTTP {r.status_code}, no access_token in reply"
-        raw = str(data)[:160] if data else f"HTTP {r.status_code} (empty body)"
-        logger.info(f"seedr authorize reply: {raw}")
-        low = last.lower()
-        pending = (not err) or "pending" in low or "slow_down" in low
-        if not pending:
-            raise RuntimeError(f"Seedr refused the code: {last}. Run /seedrlogin again for a fresh code.")
         if time.time() >= deadline:
-            detail = "returned an empty token" if (isinstance(data, dict) and data.get("access_token") == "") else raw
+            # Last try via seedrcc's native from_device_code before reporting pending
+            try:
+                with Seedr.from_device_code(device_code) as c:
+                    if getattr(c.token, "access_token", None):
+                        c.list_contents()
+                        return save_account(name, c.token)
+            except Exception:
+                pass
             raise SeedrPending(
-                "Seedr hasn't approved this code yet (" + detail + ") — open seedr.cc/devices "
-                "(logged in to the account you want), enter the code exactly as shown, then tap "
-                "the button again. If Seedr's device endpoint stays stuck, use "
-                "/seedrlogin email password name instead.")
+                "Seedr hasn't approved this code yet — open seedr.cc/devices "
+                "(logged in to the account you want) and enter the code. "
+                "The bot is auto-checking in the background; or use "
+                "/seedrlogin email password name for instant login.")
         time.sleep(3)
-    tok = Token(access_token=data["access_token"],
-                refresh_token=data.get("refresh_token"), device_code=device_code)
     with Seedr(token=tok) as client:
         client.list_contents()           # verify the token really works
         return save_account(name, client.token)
@@ -285,6 +305,159 @@ def delete_item(name, kind, item_id):
         else:
             raise ValueError(f"Unknown Seedr item kind: {kind}")
     return True
+
+
+def get_account_info(name):
+    """Full Seedr account profile + live storage & item counts."""
+    with _client_for(name) as c:
+        settings = {}
+        if hasattr(c, "get_settings"):
+            try:
+                settings = _as_dict(c.get_settings())
+            except Exception as e:
+                logger.debug(f"seedr get_settings skipped for {name}: {e}")
+        root = _as_dict(c.list_contents())
+    acct_d = _as_dict(settings.get("account") or settings)
+    used = int(root.get("space_used") or acct_d.get("space_used") or 0)
+    smax = int(root.get("space_max") or acct_d.get("space_max") or 0)
+    return {
+        "username": str(acct_d.get("username") or settings.get("username") or name),
+        "email": str(acct_d.get("email") or settings.get("email") or "—"),
+        "package": str(acct_d.get("package_name") or acct_d.get("package") or "Free"),
+        "invites": int(acct_d.get("invites") or acct_d.get("invites_accepted") or 0),
+        "space_used": used,
+        "space_max": smax,
+        "space_free": max(0, smax - used),
+        "folders": len(root.get("folders") or []),
+        "files": len(root.get("files") or []),
+        "transfers": len(root.get("transfers") or root.get("torrents") or []),
+    }
+
+
+def add_torrent_cloud(name, source, folder_id=None):
+    """Add a magnet link, .torrent URL, or local .torrent file directly
+    into Seedr cloud without downloading locally."""
+    src = (source or "").strip()
+    if not src:
+        raise ValueError("Empty magnet or torrent source")
+    with _client_for(name) as c:
+        kw = {}
+        if folder_id and str(folder_id) not in ("0", ""):
+            kw["folder_id"] = str(folder_id)
+        if src.startswith("magnet:"):
+            try:
+                res = _as_dict(c.add_torrent(magnet_link=src, **kw))
+            except TypeError:
+                res = _as_dict(c.add_torrent(magnet_link=src))
+        else:
+            try:
+                res = _as_dict(c.add_torrent(torrent_file=src, **kw))
+            except TypeError:
+                res = _as_dict(c.add_torrent(torrent_file=src))
+    if res.get("error"):
+        raise RuntimeError(str(res.get("error")))
+    if res.get("result") is False:
+        raise RuntimeError(str(res.get("message") or res.get("code") or "Seedr rejected torrent"))
+    return {
+        "id": str(res.get("user_torrent_id") or res.get("id") or ""),
+        "title": str(res.get("title") or res.get("name") or "torrent"),
+    }
+
+
+def create_folder(name, folder_name):
+    """Create a folder inside Seedr."""
+    fn = (folder_name or "").strip()
+    if not fn:
+        raise ValueError("Folder name cannot be empty")
+    with _client_for(name) as c:
+        res = _as_dict(c.add_folder(fn))
+    if res.get("error") or res.get("result") is False:
+        raise RuntimeError(str(res.get("error") or res.get("message") or "Could not create folder"))
+    return True
+
+
+def rename_item(name, kind, item_id, new_name):
+    """Rename a Seedr file or folder."""
+    nn = (new_name or "").strip()
+    if not nn:
+        raise ValueError("New name cannot be empty")
+    with _client_for(name) as c:
+        item_id = str(item_id)
+        if kind == "file":
+            res = _as_dict(c.rename_file(item_id, nn))
+        elif kind == "folder":
+            res = _as_dict(c.rename_folder(item_id, nn))
+        else:
+            raise ValueError(f"Cannot rename kind: {kind}")
+    if res.get("error") or res.get("result") is False:
+        raise RuntimeError(str(res.get("error") or res.get("message") or "Rename failed"))
+    return True
+
+
+def search_files(name, query):
+    """Search files & folders across a Seedr account."""
+    q = (query or "").strip()
+    if not q:
+        return {"folders": [], "files": []}
+    with _client_for(name) as c:
+        if hasattr(c, "search_files"):
+            try:
+                res = _as_dict(c.search_files(q))
+                return {
+                    "folders": [_as_dict(x) for x in (res.get("folders") or [])],
+                    "files": [_as_dict(x) for x in (res.get("files") or [])],
+                }
+            except Exception as e:
+                logger.debug(f"seedr search_files fallback for {name}: {e}")
+    # Fallback recursive scan
+    ql = q.lower()
+    found_folders, found_files = [], []
+    stack = [None]
+    visited = set()
+    while stack and len(visited) < 40:
+        fid = stack.pop()
+        if fid in visited:
+            continue
+        visited.add(fid)
+        info = list_contents(name, folder_id=fid)
+        for fl in info["folders"]:
+            if ql in str(fl.get("name", "")).lower():
+                found_folders.append(fl)
+            stack.append(str(fl.get("id")))
+        for f in info["files"]:
+            if ql in str(f.get("name", "")).lower():
+                found_files.append(f)
+    return {"folders": found_folders, "files": found_files}
+
+
+def clear_account(name):
+    """Delete all active transfers, root folders, and root files on `name`."""
+    info = list_contents(name)
+    counts = {"transfers": 0, "folders": 0, "files": 0}
+    with _client_for(name) as c:
+        for t in info["transfers"]:
+            try:
+                c.delete_torrent(str(t.get("id")))
+                counts["transfers"] += 1
+            except Exception:
+                pass
+        for fl in info["folders"]:
+            try:
+                c.delete_folder(str(fl.get("id")))
+                counts["folders"] += 1
+            except Exception:
+                pass
+        for f in info["files"]:
+            try:
+                c.delete_file(str(f.get("folder_file_id") or f.get("id")))
+                counts["files"] += 1
+            except Exception:
+                pass
+    return counts
+
+
+def get_token_string(name):
+    return all_accounts().get(name)
 
 
 def pick_best_account():

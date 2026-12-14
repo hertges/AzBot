@@ -64,6 +64,8 @@ SETTINGS_FILE    = os.path.join(DATA_DIR, "settings.json")
 USERS_FILE       = os.path.join(DATA_DIR, "users.json")
 COOKIES_DIR      = os.path.join(DATA_DIR, "cookies")
 ROOT_COOKIES_FILE = os.path.join(_BASE_DIR, "cookies.txt")
+GDL_CONFIG_FILE   = os.path.join(DATA_DIR, "gallery-dl.conf")
+ROOT_GDL_CONFIG   = os.path.join(_BASE_DIR, "gallery-dl.conf")
 COOKIES_URL      = os.environ.get("COOKIES_URL", os.environ.get("YT_COOKIES_URL", "")).strip()
 os.makedirs(COOKIES_DIR, exist_ok=True)
 # Per-user, per-type Instagram index ledgers (data/indexes/<user>.<type>.txt)
@@ -113,7 +115,7 @@ DRIVE_UPLOAD_CONCURRENCY = int(os.environ.get("DRIVE_UPLOAD_CONCURRENCY", "1") o
 # Concurrent job workers (each = one download+upload pipeline). 1 keeps the
 # bot responsive while halving worst-case concurrent subprocess/buffer load
 # vs the old hardcoded 4 — raise via env if you serve many chats at once.
-QUEUE_WORKERS = int(os.environ.get("QUEUE_WORKERS", "1") or 1)
+QUEUE_WORKERS = int(os.environ.get("QUEUE_WORKERS", "2") or 2)
 # asyncio.to_thread pool for message/callback handlers (see utils.guarded).
 # Must comfortably exceed the number of simultaneously-slow things a handler
 # can legally do (yt-dlp probes, Drive listings, ffprobe) so taps and
@@ -185,6 +187,17 @@ try:
 except (ValueError, _json.JSONDecodeError) as e:
     print(f"WARNING: couldn't parse YT_DLP_OPTIONS ({e}) — ignoring it")
     YT_DLP_OPTIONS = {}
+
+# Optional raw gallery-dl option overrides as a JSON object (anasty17 MLTB style),
+# e.g.: GALLERY_DL_OPTIONS={"extractor.simpcity.whitelist": ["saint", "cyberdrop", "pixeldrain"]}
+_GDL_OPTIONS_RAW = os.environ.get("GALLERY_DL_OPTIONS", "").strip()
+try:
+    GALLERY_DL_OPTIONS = _json.loads(_GDL_OPTIONS_RAW) if _GDL_OPTIONS_RAW else {}
+    if not isinstance(GALLERY_DL_OPTIONS, dict):
+        raise ValueError("GALLERY_DL_OPTIONS must be a JSON object")
+except (ValueError, _json.JSONDecodeError) as e:
+    print(f"WARNING: couldn't parse GALLERY_DL_OPTIONS ({e}) — ignoring it")
+    GALLERY_DL_OPTIONS = {}
 
 # ── Logging ──────────────────────────────────────────────────────────────
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()

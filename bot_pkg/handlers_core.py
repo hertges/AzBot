@@ -1210,9 +1210,11 @@ def _launch_status_and_job(client, chat_id, reply_msg_id_unused, session,
     # param, so (WZML-X-style) a new send needs reply_to_message_id pointing
     # at a message already in the topic, or it lands in the group's General
     # topic instead of the one the user is actually chatting in.
+    _q_pos = state.task_queue.qsize() + 1
+    _q_note = f" (queue #{_q_pos})" if len(state.ACTIVE_JOBS) >= config.QUEUE_WORKERS else ""
     status = client.send_message(
         chat_id,
-        f"🔎 Queued{tag} — <code>{esc(task_id)}</code>",
+        f"🔎 Queued{tag}{_q_note} — <code>{esc(task_id)}</code>",
         reply_to_message_id=session["reply_to"],
         reply_markup=cancel_kb(task_id))
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
@@ -1433,6 +1435,16 @@ def dispatch_link(client, message, url, dest, zip_output=False, rename=None, fol
         return dispatch_instagram(client, message, url, dest,
                                   extra_args=extra_args, folder=folder)
 
+    # anasty17 MLTB parity: route sites natively supported by gallery-dl
+    # (e.g. simpcity, kemono, coomer, bunkr, pixiv, danbooru…) directly to
+    # gallery-dl instead of letting yt-dlp's generic extractor 403 on them.
+    if not format_selector and not engine.is_direct_file_link(url):
+        from .handlers_subproc import is_gallery_dl_url, queue_subprocess_job
+        if is_gallery_dl_url(url):
+            logger.info(f"auto-routing gallery-dl supported site: {url}")
+            return queue_subprocess_job(client, message, "gallery", url, dest, zip_output,
+                                         extra_args=extra_args, folder=folder)
+
     queue_leech_job(client, message, url, dest, zip_output, rename=rename, folder=folder,
                     format_selector=format_selector)
 
@@ -1537,6 +1549,36 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
                 return
         else:
+            # Instant server-side Drive-to-Drive copy when mirroring to Google Drive
+            # (0 bytes local transfer, completes in <1s). Falls back to fast download+upload
+            # if target is an rclone remote, zip is requested, or cross-account copy is denied.
+            _ckind, _ = state.get_cloud_target(chat_id)
+            if dest == "drive" and not zip_output and _ckind == "gdrive":
+                try:
+                    throttled_edit(client, chat_id, msg_id, "⚡ Copying server-side inside Google Drive…", force=True)
+                    cinfo = drive.copy_file(
+                        meta["id"], rename=rename, folder=folder,
+                        chat_id=chat_id, orig_name=meta.get("name"),
+                    )
+                    if cinfo:
+                        done_kb = mk_kb(cinfo, [[
+                            InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{cinfo['id']}"),
+                            InlineKeyboardButton("📥 Send to Telegram", callback_data=f"qsnd:{cinfo['id']}"),
+                        ], [
+                            InlineKeyboardButton("✏️ Rename", callback_data=f"qren:{cinfo['id']}"),
+                            InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{cinfo['id']}"),
+                        ]])
+                        sz_txt = fmtsz(cinfo.get("size") or int(meta.get("size") or 0))
+                        summary = (f"⚡ <b>{esc(cinfo['name'])}</b> (instant Drive copy)\n"
+                                   f"📦 <code>{sz_txt}</code> → {config.DEST_LABEL[dest]}")
+                        if folder:
+                            summary += f" 📁<code>{esc(folder)}</code>"
+                        summary += f"\n{cinfo['link']}"
+                        throttled_edit(client, chat_id, msg_id, summary, markup=done_kb, force=True)
+                        autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
+                        return
+                except Exception as ce:
+                    logger.info(f"[{task_id}] server-side Drive copy skipped ({ce}) — downloading instead")
             _download_gdrive_single(client, chat_id, msg_id, task_id, meta, task_dir)
 
         if state.is_cancelled(task_id):
@@ -2216,6 +2258,9 @@ def auto_leech(client, message):
             return handle_multi_collect(client, message, target)
         if kind == "split_size_mb":
             return handle_split_size_input(client, message)
+        if isinstance(kind, tuple) and kind[0].startswith("seedr_"):
+            from .handlers_seedr import handle_seedr_text_input
+            return handle_seedr_text_input(client, message, kind, target)
 
     # Live shell owns plain text while a session is open (admin only) —
     # this is what makes /sh a continuous terminal instead of one-shot runs.
