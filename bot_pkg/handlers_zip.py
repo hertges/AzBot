@@ -539,56 +539,140 @@ def _deliver_extracted_dir(client, chat_id, msg_id, task_id, out_dir, reply_to,
     autoclean_if_enabled(client, chat_id, msg_id, reply_to, "telegram")
 
 
+def _render_unzip_summary(client, chat_id, msg_id, reply_to, dest, target_folder,
+                          disp, sent, failed, extract_errs=()):
+    """Finalize Telegram / Drive summary card after streaming extraction+upload."""
+    all_errs = list(extract_errs or []) + list(failed or [])
+    if sent == 0 and all_errs:
+        return throttled_edit(
+            client, chat_id, msg_id,
+            f"❌ Extraction/delivery failed:\n<code>{esc(str(all_errs[0])[:300])}</code>",
+            force=True,
+        )
+    if sent == 0:
+        return throttled_edit(client, chat_id, msg_id, "❌ Archive was empty.", force=True)
+
+    if dest == "drive":
+        summary = f"✅ Unpacked — <code>{sent}</code> file(s) → ☁️ Drive"
+        if target_folder:
+            summary += f" 📁<code>{esc(target_folder)}</code>"
+        if all_errs:
+            summary += f"\n⚠️ {len(all_errs)} error(s)"
+            for fline in all_errs[:3]:
+                summary += f"\n• <code>{esc(str(fline)[:140])}</code>"
+        if disp.drive_links:
+            summary += "\n" + "\n".join(disp.drive_links[:10])
+            if len(disp.drive_links) > 10:
+                summary += f"\n… +{len(disp.drive_links) - 10} more"
+        kb = None
+        if disp.drive_ids:
+            last_id = disp.drive_ids[-1]
+            kb = mk_kb({"id": last_id}, [[
+                InlineKeyboardButton("📥 Send to Telegram", callback_data=f"qsnd:{last_id}"),
+                InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{last_id}"),
+            ], [
+                InlineKeyboardButton("✏️ Rename", callback_data=f"qren:{last_id}"),
+                InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{last_id}"),
+            ]])
+        throttled_edit(client, chat_id, msg_id, summary, markup=kb, force=True)
+        autoclean_if_enabled(client, chat_id, msg_id, reply_to, "drive")
+        return
+
+    summary = f"✅ Unpacked — <code>{sent}</code> file(s)"
+    if all_errs:
+        summary += f"\n⚠️ {len(all_errs)} error(s)"
+        for fline in all_errs[:3]:
+            summary += f"\n• <code>{esc(str(fline)[:140])}</code>"
+    throttled_edit(client, chat_id, msg_id, summary, force=True)
+    autoclean_if_enabled(client, chat_id, msg_id, reply_to, "telegram")
+
+
 def _finish_unzip(client, chat_id, msg_id, task_id, src_path, task_dir, reply_to,
                   dest="telegram", folder=None, force_7z=False, file_anchor=None,
                   password=None, split_bytes=None):
-    """Extract one archive (or multipart anchor) and deliver every inner file."""
+    """Streaming extraction + upload: each extracted file is uploaded and deleted
+    immediately while the archive is still unpacking, with automatic low-disk
+    backpressure so large archives only need ~1x disk space instead of 2x."""
+    out_dir = os.path.join(task_dir, "extracted")
+    os.makedirs(out_dir, exist_ok=True)
+    base_stem = os.path.splitext(os.path.basename(src_path))[0]
+    if base_stem.lower().endswith(".tar"):
+        base_stem = os.path.splitext(base_stem)[0]
+    root_label = safe_filename(base_stem, "extracted")
+    target_folder = (
+        f"{folder.strip('/')}/{root_label}" if (dest == "drive" and folder and root_label)
+        else (root_label if (dest == "drive" and root_label) else folder)
+    )
+
+    disp = LiveDispatcher(
+        client, chat_id, msg_id, out_dir, dest,
+        reply_to=file_anchor, task_id=task_id,
+        folder=target_folder, watch=False,
+        preserve_tree=True, split_bytes=split_bytes,
+        title=root_label,
+    )
+    extract_err = None
     try:
-        throttled_edit(client, chat_id, msg_id, "📦 Extracting…", markup=cancel_kb(task_id), force=True)
-        out_dir = os.path.join(task_dir, "extracted")
+        disp.set_stage_line("📦 Extracting &amp; streaming uploads…", force=True)
 
         def _report(text, force=False):
             try:
-                throttled_edit(
-                    client, chat_id, msg_id, text,
-                    markup=cancel_kb(task_id) if task_id else None, force=force,
-                )
+                disp.set_stage_line(text, force=force)
             except Exception as e:
                 logger.warning(f"status update skipped: {type(e).__name__}: {e}")
 
         def _cancelled():
             return bool(task_id and state.is_cancelled(task_id))
 
-        if force_7z:
-            archives.extract_multipart(
-                src_path, out_dir, password=password,
-                report=_report, cancelled=_cancelled,
-            )
-        else:
-            archives.extract_archive(
-                src_path, out_dir, password=password,
-                report=_report, cancelled=_cancelled,
-            )
-        # Clean source archive before uploading to save disk space
+        try:
+            if force_7z:
+                archives.extract_multipart(
+                    src_path, out_dir, password=password,
+                    report=_report, cancelled=_cancelled,
+                    on_file_ready=disp.submit,
+                    has_inflight_fn=lambda: disp.pending_count() > 0,
+                )
+            else:
+                archives.extract_archive(
+                    src_path, out_dir, password=password,
+                    report=_report, cancelled=_cancelled,
+                    on_file_ready=disp.submit,
+                    has_inflight_fn=lambda: disp.pending_count() > 0,
+                )
+        except state.CancelledError:
+            disp.stop()
+            raise
+        except RuntimeError as re_err:
+            # Propagate EOCD / multipart-repair diagnostics untouched when nothing uploaded yet
+            if disp.sent == 0 and disp.pending_count() == 0:
+                disp.stop()
+                raise
+            extract_err = str(re_err)
+            logger.warning(f"[{task_id}] partial streaming extraction error: {re_err}")
+
+        # Delete source archive right away to free disk before tail uploads finish
         try:
             if os.path.isfile(src_path):
                 os.remove(src_path)
         except OSError:
             pass
 
-        base_stem = os.path.splitext(os.path.basename(src_path))[0]
-        if base_stem.lower().endswith(".tar"):
-            base_stem = os.path.splitext(base_stem)[0]
-        _deliver_extracted_dir(
-            client, chat_id, msg_id, task_id, out_dir, reply_to,
-            dest=dest, folder=folder, file_anchor=file_anchor,
-            split_bytes=split_bytes, root_label=safe_filename(base_stem, "extracted"),
+        disp.set_stage_line(None)
+        sent, failed = disp.finalize(timeout=3600)
+        if state.is_cancelled(task_id):
+            return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+        _render_unzip_summary(
+            client, chat_id, msg_id, reply_to, dest, target_folder,
+            disp, sent, failed, extract_errs=[extract_err] if extract_err else (),
         )
     except state.CancelledError:
+        disp.stop()
         raise
     except RuntimeError:
+        disp.stop()
         raise
     except Exception as e:
+        disp.stop()
         logger.exception("unzip job failed")
         throttled_edit(client, chat_id, msg_id, f"❌ <code>{esc(str(e)[:300])}</code>", force=True)
 
@@ -961,30 +1045,45 @@ def run_unzip_drive_job(client, chat_id, msg_id, drive_folder_id, task_id, reply
                     force=True,
                 )
 
-        def _urep(txt, force=False):
-            try:
-                throttled_edit(client, chat_id, msg_id, txt, markup=cancel_kb(task_id), force=force)
-            except Exception:
-                pass
+        root_lbl = safe_filename((meta or {}).get("name"), "extracted")
+        target_folder = (
+            f"{folder.strip('/')}/{root_lbl}" if (dest == "drive" and folder and root_lbl)
+            else (root_lbl if (dest == "drive" and root_lbl) else folder)
+        )
+        disp = LiveDispatcher(
+            client, chat_id, msg_id, out_dir, dest,
+            reply_to=file_anchor, task_id=task_id,
+            folder=target_folder, watch=False,
+            preserve_tree=True, split_bytes=split_bytes,
+            title=root_lbl,
+        )
+        try:
+            def _urep(txt, force=False):
+                try:
+                    disp.set_stage_line(txt, force=force)
+                except Exception:
+                    pass
 
-        n_arch, arch_errs = archives.unpack_dir_archives(
-            dl_dir, out_dir, password=password,
-            report=_urep, cancelled=lambda: state.is_cancelled(task_id),
-        )
-        if state.is_cancelled(task_id):
-            return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-        if n_arch == 0 and arch_errs:
-            return throttled_edit(
-                client, chat_id, msg_id,
-                f"❌ Extraction failed:\n<code>{esc(arch_errs[0][:300])}</code>",
-                force=True,
+            n_arch, arch_errs = archives.unpack_dir_archives(
+                dl_dir, out_dir, password=password,
+                report=_urep, cancelled=lambda: state.is_cancelled(task_id),
+                on_file_ready=disp.submit,
+                has_inflight_fn=lambda: disp.pending_count() > 0,
             )
-        _deliver_extracted_dir(
-            client, chat_id, msg_id, task_id, out_dir, reply_to,
-            dest=dest, folder=folder, file_anchor=file_anchor,
-            split_bytes=split_bytes,
-            root_label=safe_filename((meta or {}).get("name"), "extracted"),
-        )
+            if state.is_cancelled(task_id):
+                disp.stop()
+                return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+            disp.set_stage_line(None)
+            sent, failed = disp.finalize(timeout=3600)
+            if state.is_cancelled(task_id):
+                return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+            _render_unzip_summary(
+                client, chat_id, msg_id, reply_to, dest, target_folder,
+                disp, sent, failed, extract_errs=arch_errs,
+            )
+        except BaseException:
+            disp.stop()
+            raise
     except CancelledError:
         throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
     except Exception as e:
@@ -1030,36 +1129,47 @@ def run_unzip_url_job(client, chat_id, msg_id, url, task_id, reply_to,
                 force=True,
             )
 
-        def _urep(txt, force=False):
-            try:
-                throttled_edit(client, chat_id, msg_id, txt, markup=cancel_kb(task_id), force=force)
-            except Exception:
-                pass
-
-        n_arch, arch_errs = archives.unpack_dir_archives(
-            dl_dir, out_dir, password=password,
-            report=_urep, cancelled=lambda: state.is_cancelled(task_id),
-        )
-        if state.is_cancelled(task_id):
-            return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-        if n_arch == 0 and arch_errs:
-            return throttled_edit(
-                client, chat_id, msg_id,
-                f"❌ Extraction failed:\n<code>{esc(arch_errs[0][:300])}</code>",
-                force=True,
-            )
-
         root_lbl = None
         if len(got_files) == 1:
             st = os.path.splitext(os.path.basename(got_files[0]))[0]
             if st.lower().endswith(".tar"):
                 st = os.path.splitext(st)[0]
             root_lbl = safe_filename(st, "extracted")
-        _deliver_extracted_dir(
-            client, chat_id, msg_id, task_id, out_dir, reply_to,
-            dest=dest, folder=folder, file_anchor=file_anchor,
-            split_bytes=split_bytes, root_label=root_lbl,
+
+        disp = LiveDispatcher(
+            client, chat_id, msg_id, out_dir, dest,
+            reply_to=file_anchor, task_id=task_id,
+            folder=folder, watch=False,
+            preserve_tree=True, split_bytes=split_bytes,
+            title=root_lbl or "Unpacked",
         )
+        try:
+            def _urep(txt, force=False):
+                try:
+                    disp.set_stage_line(txt, force=force)
+                except Exception:
+                    pass
+
+            n_arch, arch_errs = archives.unpack_dir_archives(
+                dl_dir, out_dir, password=password,
+                report=_urep, cancelled=lambda: state.is_cancelled(task_id),
+                on_file_ready=disp.submit,
+                has_inflight_fn=lambda: disp.pending_count() > 0,
+            )
+            if state.is_cancelled(task_id):
+                disp.stop()
+                return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+            disp.set_stage_line(None)
+            sent, failed = disp.finalize(timeout=3600)
+            if state.is_cancelled(task_id):
+                return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
+            _render_unzip_summary(
+                client, chat_id, msg_id, reply_to, dest, folder,
+                disp, sent, failed, extract_errs=arch_errs,
+            )
+        except BaseException:
+            disp.stop()
+            raise
     except CancelledError:
         throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
     except Exception as e:

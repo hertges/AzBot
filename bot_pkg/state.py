@@ -436,10 +436,18 @@ def resolve_cookie_path(chat_id=None, user_id=None, url=None):
         except Exception:
             host = ""
         if host:
-            # Treat youtu.be as youtube.com for cookie matching
+            # Domain aliases so cookies exported from sister domains match automatically
             match_hosts = [host]
-            if host == "youtu.be":
-                match_hosts.append("youtube.com")
+            _bare = host[4:] if host.startswith("www.") else host
+            _alias_groups = (
+                ("youtube.com", "youtu.be", "music.youtube.com"),
+                ("simpcity.cr", "simpcity.su"),
+                ("x.com", "twitter.com"),
+                ("bunkr.cr", "bunkr.sk", "bunkr.si", "bunkr.ac", "bunkr.ph", "bunkrr.su", "bunkrr.ru"),
+            )
+            for grp in _alias_groups:
+                if _bare in grp or any(_bare.endswith("." + g) for g in grp):
+                    match_hosts.extend(grp)
             for p in existing:
                 if any(_cookie_file_matches_host(p, h) for h in match_hosts):
                     return p

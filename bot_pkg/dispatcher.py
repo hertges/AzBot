@@ -120,6 +120,7 @@ class LiveDispatcher:
         # unified progress view state (see _render): (name, done, total)
         self._up_state = None
         self._dl_state = None
+        self._stage_line = None
         self._view_lock = threading.Lock()
         # watch=False → NO filesystem watcher: the caller submits files
         # explicitly (yt-dlp playlists — the watcher would sweep up yt-dlp's
@@ -183,18 +184,36 @@ class LiveDispatcher:
     def submit(self, fpath):
         self._futures.append(self._executor.submit(self._upload_one, fpath))
 
+    def pending_count(self):
+        """Number of files currently queued/uploading or buffered in album."""
+        n = sum(1 for f in list(self._futures) if not f.done())
+        with self._album_lock:
+            n += len(self._album)
+        return n
+
+    def set_stage_line(self, text, force=False):
+        """Show a secondary pipeline status line (e.g. live archive extraction
+        progress or low-disk pause) inside the unified card without flickering."""
+        with self._view_lock:
+            self._stage_line = text
+            rendered = self._render()
+        if not self.quiet:
+            throttled_edit(self.client, self.chat_id, self.msg_id, rendered,
+                           markup=cancel_kb(self.task_id) if self.task_id else None,
+                           force=force)
+
     def header_text(self):
-        """Live position line for multi-file jobs with known totals:
-        '📂 Vacation — 37/214 sent • 1.2 GB / 4.5 GB'. Empty when totals
-        weren't provided (single files, IG, torrent jobs) — callers just
-        omit it, so existing progress texts are unchanged for them."""
-        if not self.total_files:
-            return ""
-        line = (f"📂 {esc(self.title or 'folder')} — "
-                f"<b>{self.sent}</b>/{self.total_files} sent")
-        if self.total_bytes:
-            line += f" • {fmtsz(self.bytes_sent)} / {fmtsz(self.total_bytes)}"
-        return line
+        """Live position line for multi-file jobs (known or streaming totals)."""
+        if self.total_files:
+            line = (f"📂 {esc(self.title or 'folder')} — "
+                    f"<b>{self.sent}</b>/{self.total_files} sent")
+            if self.total_bytes:
+                line += f" • {fmtsz(self.bytes_sent)} / {fmtsz(self.total_bytes)}"
+            return line
+        if self.title:
+            return (f"📂 {esc(self.title)} — "
+                    f"<b>{self.sent}</b> sent • <code>{fmtsz(self.bytes_sent)}</code>")
+        return ""
 
     def _render(self, speed=""):
         """ONE coherent view of the overlap: folder position + upload bar +
@@ -223,6 +242,8 @@ class LiveDispatcher:
             else:
                 bar_txt = f"{ui.pulse_bar(int(time.time()), 10)} • <code>{fmtsz(done)}</code>"
             lines.append(f"⬇️ <code>{esc(str(name)[:60])}</code>\n   {bar_txt}")
+        if self._stage_line:
+            lines.append(self._stage_line)
         return "\n".join(lines) or "☁️ Working…"
 
     def _set_upload(self, name, done, total, speed=""):
@@ -691,6 +712,7 @@ class LiveDispatcher:
         self._executor.shutdown(wait=True)
         with self._view_lock:
             self._up_state = None
+            self._stage_line = None
             text = self._render()
         if not self.quiet:
             throttled_edit(self.client, self.chat_id, self.msg_id, text, force=True)

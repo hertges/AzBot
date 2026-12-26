@@ -14,7 +14,10 @@ Supports:
 """
 import os
 import re
+import select
 import shutil
+import signal
+import threading
 import subprocess
 import tarfile
 import time
@@ -241,12 +244,138 @@ def is_archive_file(fpath, strict_office=False):
     return _probe_7z(fpath)
 
 
+# ── Clean 7z text & disk backpressure helpers ─────────────────────────────
+def _render_terminal_line(raw_line):
+    """Emulate terminal cursor movement for \x08 (backspace) and \r so 7z's
+    'N backspaces + N spaces + N backspaces + real text' renders cleanly."""
+    buf = []
+    pos = 0
+    for ch in raw_line:
+        if ch == "\x08":
+            if pos > 0:
+                pos -= 1
+        elif ch == "\r":
+            pos = 0
+        else:
+            if pos < len(buf):
+                buf[pos] = ch
+            else:
+                buf.append(ch)
+            pos += 1
+    return "".join(buf)
+
+
+def _clean_7z_text(raw):
+    """Strip 7z's interactive \x08 backspace animation and carriage returns
+    so log/error tails and -bb1 file lines are always clean."""
+    if not raw:
+        return ""
+    s = raw.replace("\r\n", "\n")
+    lines = []
+    for raw_ln in s.split("\n"):
+        rendered = _render_terminal_line(raw_ln).strip()
+        if not rendered:
+            continue
+        # Strip any leading leftover progress prefix stuck before "- path"
+        # (e.g. "30% 1 - a.mp4- sub/b.mp4" if terminal didn't fully erase)
+        m_stuck = re.match(r"^\d{1,3}%\s+\d+\s+-\s+.*?(?=-\s+\S)", rendered)
+        if m_stuck:
+            rendered = rendered[m_stuck.end():].strip()
+        # Skip pure progress-percentage noise lines
+        if re.match(r"^\d{1,3}%(?:\s+\d+(?:\s*-\s*.*)?)?$", rendered):
+            continue
+        lines.append(rendered)
+    return "\n".join(lines)
+
+
+def _format_7z_error(stderr_text, stdout_text=""):
+    """Extract the most informative error lines from separated 7z stderr/stdout."""
+    clean_err = _clean_7z_text(stderr_text)
+    clean_out = _clean_7z_text(stdout_text)
+    combined = (clean_err + "\n" + clean_out).strip()
+    low = combined.lower()
+
+    if "wrong password" in low or "can not open encrypted" in low or "enter password" in low:
+        return "Archive is password-protected (or wrong password). Pass <code>-p yourpassword</code>."
+    if "no space left on device" in low or "disk full" in low or (
+        ("write error" in low or "can not open output file" in low) and state.disk_free_mb() < 120
+    ):
+        return (
+            f"Disk full while extracting (only {state.disk_free_mb()} MB free). "
+            f"Run /clean or free space on the server."
+        )
+
+    # Prefer explicit ERROR / Sub items / CRC lines from stderr first
+    err_lines = [
+        ln for ln in (clean_err.splitlines() + clean_out.splitlines())
+        if any(k in ln.lower() for k in (
+            "error", "crc", "data error", "headers error", "unexpected end",
+            "cannot open", "can not open", "no space", "permission denied",
+            "unsupported", "corrupt", "failed",
+        ))
+    ]
+    if err_lines:
+        return "7z failed: " + " | ".join(dict.fromkeys(err_lines))[:300]
+    fallback = (clean_err or clean_out or "unknown extraction error")
+    return f"7z failed: {fallback[-300:]}"
+
+
+def _wait_for_disk(cancelled=None, report=None, has_inflight_fn=None, proc=None):
+    """Disk backpressure for streaming extraction: if free disk drops below
+    MIN_FREE_MB while uploads are actively running and deleting files, pause
+    extraction (SIGSTOP for 7z, sleep loop for Python zip/tar) until space
+    recovers or all in-flight uploads finish."""
+    if not has_inflight_fn:
+        return
+    pause_mb = max(config.MIN_FREE_MB, 250)
+    if state.disk_free_mb() >= pause_mb:
+        return
+    if not has_inflight_fn():
+        return
+
+    resume_mb = pause_mb + 150
+    stopped = False
+    if proc is not None and proc.poll() is None and hasattr(signal, "SIGSTOP"):
+        try:
+            os.kill(proc.pid, signal.SIGSTOP)
+            stopped = True
+            logger.info(f"disk low ({state.disk_free_mb()} MB free) — paused 7z pid {proc.pid} while uploads drain")
+        except OSError:
+            stopped = False
+
+    last_rep = 0.0
+    try:
+        while state.disk_free_mb() < resume_mb and has_inflight_fn():
+            if cancelled and cancelled():
+                raise state.CancelledError("cancelled by user")
+            now = time.time()
+            if report and now - last_rep >= 4.0:
+                last_rep = now
+                report(
+                    f"⏸️ <b>Low disk ({state.disk_free_mb()} MB free)</b> — "
+                    f"paused extraction while uploads free space…",
+                    force=(last_rep == now),
+                )
+            time.sleep(1.5)
+    finally:
+        if stopped and proc is not None and proc.poll() is None and hasattr(signal, "SIGCONT"):
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+                logger.info(f"disk recovered ({state.disk_free_mb()} MB free) — resumed 7z pid {proc.pid}")
+            except OSError:
+                pass
+
+
 def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000,
-                      report=None, cancelled=None):
+                      report=None, cancelled=None, on_file_ready=None,
+                      has_inflight_fn=None):
     """ZipSlip-proof extraction using Python's zipfile with live chunked progress.
-    Falls back to 7z automatically if the archive uses AES encryption."""
+    When `on_file_ready` is given, extracts each member atomically (via `.part`),
+    immediately dispatches it for upload+delete, and applies disk backpressure
+    so huge archives only need ~1x disk instead of 2x."""
     base = os.path.realpath(dest_dir)
     pwd_bytes = password.encode("utf-8") if password else None
+    streaming = callable(on_file_ready)
     try:
         with zipfile.ZipFile(src) as zf:
             infos = zf.infolist()
@@ -254,8 +383,12 @@ def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000,
                 raise RuntimeError(f"archive blocked: {len(infos)} entries (>{max_entries})")
             total = sum(i.file_size for i in infos)
             free_b = state.disk_free_mb() * 1024 * 1024
-            if total + config.MIN_FREE_MB * 1024 * 1024 > free_b:
-                raise RuntimeError(f"archive blocked: unpacks to {fmtsz(total)} with {fmtsz(free_b)} free")
+            # Non-streaming must fit the entire unpacked output at once;
+            # streaming deletes each file after upload, so only block if a
+            # single member exceeds free disk.
+            if not streaming:
+                if total + config.MIN_FREE_MB * 1024 * 1024 > free_b:
+                    raise RuntimeError(f"archive blocked: unpacks to {fmtsz(total)} with {fmtsz(free_b)} free")
             for info in infos:
                 if info.create_system == 3 and ((info.external_attr >> 16) & 0o170000) == 0o120000:
                     raise RuntimeError(f"archive blocked: symlink entry {info.filename[:80]}")
@@ -277,42 +410,65 @@ def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000,
                 if info.is_dir():
                     os.makedirs(target, exist_ok=True)
                     continue
+                if streaming:
+                    _wait_for_disk(cancelled=cancelled, report=report, has_inflight_fn=has_inflight_fn)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                with zf.open(info, "r", pwd=pwd_bytes) as src_fh, open(target, "wb") as dst_fh:
-                    while True:
-                        if cancelled and cancelled():
-                            raise state.CancelledError("cancelled by user")
-                        chunk = src_fh.read(4 * 1024 * 1024)
-                        if not chunk:
-                            break
-                        dst_fh.write(chunk)
-                        done_b += len(chunk)
-                        now = time.time()
-                        if report and (now - last_edit >= 2.0 or done_b == total):
-                            last_edit = now
-                            samples.append((done_b, now))
-                            if len(samples) > 6:
-                                samples.pop(0)
-                            spd = smooth_speed(samples)
-                            eta = None
-                            if total > done_b > 0 and len(samples) >= 2:
-                                dt = samples[-1][1] - samples[0][1]
-                                db = samples[-1][0] - samples[0][0]
-                                if dt > 0 and db > 0:
-                                    eta = fmt_time(int((total - done_b) / (db / dt)))
-                            report(ui.transfer_card(
-                                "📦", "Extracting ZIP", os.path.basename(rel),
-                                done_b, total,
-                                speed=spd if spd != "…" else None,
-                                eta=eta,
-                                extra_line=f"File <code>{idx}/{n_items}</code>",
-                            ), force=(done_b == total))
+                tmp_target = target + ".part" if streaming else target
+                bytes_since_check = 0
+                try:
+                    with zf.open(info, "r", pwd=pwd_bytes) as src_fh, open(tmp_target, "wb") as dst_fh:
+                        while True:
+                            if cancelled and cancelled():
+                                raise state.CancelledError("cancelled by user")
+                            if streaming and bytes_since_check >= 32 * 1024 * 1024:
+                                bytes_since_check = 0
+                                _wait_for_disk(cancelled=cancelled, report=report, has_inflight_fn=has_inflight_fn)
+                            chunk = src_fh.read(4 * 1024 * 1024)
+                            if not chunk:
+                                break
+                            dst_fh.write(chunk)
+                            done_b += len(chunk)
+                            bytes_since_check += len(chunk)
+                            now = time.time()
+                            if report and (now - last_edit >= 2.0 or done_b == total):
+                                last_edit = now
+                                samples.append((done_b, now))
+                                if len(samples) > 6:
+                                    samples.pop(0)
+                                spd = smooth_speed(samples)
+                                eta = None
+                                if total > done_b > 0 and len(samples) >= 2:
+                                    dt = samples[-1][1] - samples[0][1]
+                                    db = samples[-1][0] - samples[0][0]
+                                    if dt > 0 and db > 0:
+                                        eta = fmt_time(int((total - done_b) / (db / dt)))
+                                report(ui.transfer_card(
+                                    "📦", "Extracting ZIP", os.path.basename(rel),
+                                    done_b, total,
+                                    speed=spd if spd != "…" else None,
+                                    eta=eta,
+                                    extra_line=f"File <code>{idx}/{n_items}</code>",
+                                ), force=(done_b == total))
+                    if streaming:
+                        os.replace(tmp_target, target)
+                        if os.path.getsize(target) > 0:
+                            on_file_ready(target)
+                except BaseException:
+                    if streaming and os.path.exists(tmp_target):
+                        try:
+                            os.remove(tmp_target)
+                        except OSError:
+                            pass
+                    raise
             return zf.namelist()
     except (NotImplementedError, RuntimeError) as e:
         low = str(e).lower()
         if "compression method is not supported" in low or "password required" in low or "bad password" in low:
             if shutil.which("7z"):
-                return _extract_with_7z(src, dest_dir, password=password, report=report, cancelled=cancelled)
+                return _extract_with_7z(
+                    src, dest_dir, password=password, report=report, cancelled=cancelled,
+                    on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+                )
         if "password" in low:
             raise RuntimeError(
                 "Archive is password-protected (or wrong password). Pass <code>-p yourpassword</code>."
@@ -320,16 +476,19 @@ def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000,
         raise
 
 
-def _safe_extract_tar(src, dest_dir, max_entries=100000, report=None, cancelled=None):
-    """ZipSlip-proof tar / tar.gz / tar.bz2 / tar.xz extraction with live progress."""
+def _safe_extract_tar(src, dest_dir, max_entries=100000, report=None, cancelled=None,
+                      on_file_ready=None, has_inflight_fn=None):
+    """ZipSlip-proof tar / tar.gz / tar.bz2 / tar.xz extraction with live progress
+    and optional streaming upload + disk backpressure."""
     base = os.path.realpath(dest_dir)
+    streaming = callable(on_file_ready)
     with tarfile.open(src, "r:*") as tf:
         members = tf.getmembers()
         if len(members) > max_entries:
             raise RuntimeError(f"archive blocked: {len(members)} entries (>{max_entries})")
         total = sum(m.size for m in members if m.isfile())
         free_b = state.disk_free_mb() * 1024 * 1024
-        if total + config.MIN_FREE_MB * 1024 * 1024 > free_b:
+        if not streaming and total + config.MIN_FREE_MB * 1024 * 1024 > free_b:
             raise RuntimeError(f"archive blocked: unpacks to {fmtsz(total)} with {fmtsz(free_b)} free")
         safe_members = []
         for m in members:
@@ -356,45 +515,74 @@ def _safe_extract_tar(src, dest_dir, max_entries=100000, report=None, cancelled=
                 continue
             if not m.isfile():
                 continue
+            if streaming:
+                _wait_for_disk(cancelled=cancelled, report=report, has_inflight_fn=has_inflight_fn)
             os.makedirs(os.path.dirname(target), exist_ok=True)
             src_fh = tf.extractfile(m)
             if src_fh is None:
                 continue
-            with src_fh, open(target, "wb") as dst_fh:
-                while True:
-                    if cancelled and cancelled():
-                        raise state.CancelledError("cancelled by user")
-                    chunk = src_fh.read(4 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    dst_fh.write(chunk)
-                    done_b += len(chunk)
-                    now = time.time()
-                    if report and (now - last_edit >= 2.0 or done_b == total):
-                        last_edit = now
-                        samples.append((done_b, now))
-                        if len(samples) > 6:
-                            samples.pop(0)
-                        spd = smooth_speed(samples)
-                        report(ui.transfer_card(
-                            "📦", "Extracting TAR", os.path.basename(rel),
-                            done_b, total,
-                            speed=spd if spd != "…" else None,
-                            extra_line=f"File <code>{idx}/{n_items}</code>",
-                        ), force=(done_b == total))
+            tmp_target = target + ".part" if streaming else target
+            bytes_since_check = 0
+            try:
+                with src_fh, open(tmp_target, "wb") as dst_fh:
+                    while True:
+                        if cancelled and cancelled():
+                            raise state.CancelledError("cancelled by user")
+                        if streaming and bytes_since_check >= 32 * 1024 * 1024:
+                            bytes_since_check = 0
+                            _wait_for_disk(cancelled=cancelled, report=report, has_inflight_fn=has_inflight_fn)
+                        chunk = src_fh.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                        done_b += len(chunk)
+                        bytes_since_check += len(chunk)
+                        now = time.time()
+                        if report and (now - last_edit >= 2.0 or done_b == total):
+                            last_edit = now
+                            samples.append((done_b, now))
+                            if len(samples) > 6:
+                                samples.pop(0)
+                            spd = smooth_speed(samples)
+                            report(ui.transfer_card(
+                                "📦", "Extracting TAR", os.path.basename(rel),
+                                done_b, total,
+                                speed=spd if spd != "…" else None,
+                                extra_line=f"File <code>{idx}/{n_items}</code>",
+                            ), force=(done_b == total))
+                if streaming:
+                    os.replace(tmp_target, target)
+                    if os.path.getsize(target) > 0:
+                        on_file_ready(target)
+            except BaseException:
+                if streaming and os.path.exists(tmp_target):
+                    try:
+                        os.remove(tmp_target)
+                    except OSError:
+                        pass
+                raise
         return [m.name for m in safe_members]
 
 
-def _extract_with_7z(src, dest_dir, password=None, report=None, cancelled=None):
-    """Run 7z extraction with streamed progress, non-blocking DEVNULL stdin,
-    and password handling."""
+def _extract_with_7z(src, dest_dir, password=None, report=None, cancelled=None,
+                     on_file_ready=None, has_inflight_fn=None):
+    """Run 7z extraction with:
+      • Separated stderr (-bse2) so real ERROR lines are never drowned out by
+        -bsp1 backspace progress animations.
+      • Streaming file dispatch (when `on_file_ready` is supplied): because 7z
+        extracts strictly one file at a time, whenever `- <next_file>` appears
+        from `-bb1`, the previous file is 100% finished and immediately handed
+        to the uploader (which deletes it after upload).
+      • Disk backpressure via SIGSTOP/SIGCONT when free disk drops below
+        MIN_FREE_MB while uploads are actively freeing space."""
     if not shutil.which("7z"):
         raise RuntimeError("No extractor available (install p7zip-full / 7z).")
     os.makedirs(dest_dir, exist_ok=True)
-    run_dir = os.path.dirname(src) or dest_dir
-    logp = os.path.join(run_dir, f"__7z_{int(time.time() * 1000) % 100000}.log")
+    streaming = callable(on_file_ready)
 
-    args = ["7z", "x", "-y", f"-o{dest_dir}", "-bsp1", "-bso0"]
+    # -bso1 (file list on stdout), -bb1 (emit "- <path>" per extracted entry),
+    # -bsp1 (progress % on stdout), -bse2 (errors cleanly isolated on stderr).
+    args = ["7z", "x", "-y", f"-o{dest_dir}", "-bso1", "-bb1", "-bsp1", "-bse2"]
     if password is not None:
         args.append(f"-p{password}")
     else:
@@ -405,75 +593,189 @@ def _extract_with_7z(src, dest_dir, password=None, report=None, cancelled=None):
         args,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
     )
-    last_edit = 0.0
-    t0 = time.time()
-    try:
-        with open(logp, "wb") as lf:
-            while True:
-                if cancelled and cancelled():
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=4)
-                    except Exception:
-                        proc.kill()
-                    raise state.CancelledError("cancelled by user")
-                chunk = proc.stdout.read(1024)
-                if not chunk:
-                    break
-                lf.write(chunk)
-                now = time.time()
-                if report and now - last_edit >= 2.0:
-                    pct = re.findall(rb"(\d{1,3})%", chunk)
-                    if pct:
-                        last_edit = now
-                        pct_val = min(100, int(pct[-1].decode()))
-                        try:
-                            src_sz = os.path.getsize(src)
-                        except OSError:
-                            src_sz = 0
-                        report(ui.transfer_card(
-                            "📦", "Extracting Archive", os.path.basename(src),
-                            pct_val, 100,
-                            pct_override=pct_val,
-                            eta=f"elapsed {fmt_time(int(now - t0))}",
-                            size_text=f"<code>{fmtsz(src_sz)}</code> archive" if src_sz else None,
-                        ))
-                if time.time() - t0 > 14400:
-                    proc.terminate()
-                    raise RuntimeError("7z extraction timed out")
-            proc.wait()
-        if proc.returncode != 0:
-            tail = ""
-            try:
-                with open(logp, "rb") as fh:
-                    fh.seek(max(0, os.path.getsize(logp) - 2048))
-                    tail = fh.read().decode("utf-8", "ignore").strip()
-            except OSError:
-                pass
-            low = tail.lower()
-            if "wrong password" in low or "can not open encrypted" in low or "enter password" in low:
-                raise RuntimeError(
-                    "Archive is password-protected (or wrong password). Pass <code>-p yourpassword</code>."
-                )
-            raise RuntimeError(f"7z failed: {tail[:300]}")
-        return os.listdir(dest_dir)
-    finally:
+
+    stderr_chunks = []
+    def _drain_stderr():
+        total_err = 0
         try:
-            proc.stdout.close()
+            while True:
+                data = proc.stderr.read(4096)
+                if not data:
+                    break
+                if total_err < 32768:
+                    stderr_chunks.append(data)
+                    total_err += len(data)
         except Exception:
             pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True, name="az-7z-err")
+    err_thread.start()
+
+    stdout_tail = bytearray()
+    line_buf = ""
+    submitted = set()
+    active_file = None  # full path currently being written by 7z
+    last_edit = 0.0
+    last_disk_check = 0.0
+    t0 = time.time()
+    dest_real = os.path.realpath(dest_dir)
+    try:
+        src_sz = os.path.getsize(src)
+    except OSError:
+        src_sz = 0
+
+    def _safe_join_dest(rel_str):
+        rel = rel_str.strip().replace("\\", "/").lstrip("/")
+        if not rel:
+            return None
+        cand = os.path.realpath(os.path.join(dest_real, rel))
+        if cand != dest_real and cand.startswith(dest_real + os.sep):
+            return cand
+        return None
+
+    def _emit_ready(fp):
+        if not (streaming and fp):
+            return
+        if fp in submitted:
+            return
         try:
-            if os.path.exists(logp):
-                os.remove(logp)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                submitted.add(fp)
+                on_file_ready(fp)
         except OSError:
             pass
 
+    def _handle_stdout_line(raw_line):
+        nonlocal active_file
+        cleaned = _clean_7z_text(raw_line)
+        for sub in cleaned.splitlines():
+            # 7z -bb1 emits "- path/to/file.ext" (or "Extracting  path/to/file.ext" on older p7zip)
+            rel = None
+            if sub.startswith("- "):
+                rel = sub[2:].strip()
+            elif sub.startswith("Extracting  "):
+                rel = sub[12:].strip()
+            if not rel:
+                continue
+            fp = _safe_join_dest(rel)
+            if not fp or fp == active_file:
+                continue
+            # 7z has moved on to `fp` -> `active_file` is now completely written & closed!
+            if active_file is not None:
+                _emit_ready(active_file)
+            active_file = fp
 
-def extract_archive(src, dest_dir, password=None, report=None, cancelled=None):
+    try:
+        stdout_fd = proc.stdout.fileno()
+        while True:
+            if cancelled and cancelled():
+                raise state.CancelledError("cancelled by user")
+
+            now = time.time()
+            if now - t0 > 14400:
+                raise RuntimeError("7z extraction timed out")
+
+            if streaming and now - last_disk_check >= 1.5:
+                last_disk_check = now
+                _wait_for_disk(
+                    cancelled=cancelled, report=report,
+                    has_inflight_fn=has_inflight_fn, proc=proc,
+                )
+
+            # Non-blocking wait on stdout so disk checks & cancel stay responsive
+            # even while 7z silently decompresses a big file chunk.
+            try:
+                rlist, _, _ = select.select([stdout_fd], [], [], 1.0)
+            except (ValueError, OSError):
+                rlist = [stdout_fd]
+
+            if not rlist:
+                if proc.poll() is not None:
+                    break
+                continue
+
+            chunk = os.read(stdout_fd, 4096)
+            if not chunk:
+                break
+
+            # Keep rolling tail of stdout (last 16 KB) for fallback error diagnosis
+            stdout_tail.extend(chunk)
+            if len(stdout_tail) > 16384:
+                del stdout_tail[:-16384]
+
+            text_chunk = chunk.decode("utf-8", "ignore")
+            if streaming:
+                line_buf += text_chunk.replace("\r\n", "\n")
+                while "\n" in line_buf:
+                    ln, line_buf = line_buf.split("\n", 1)
+                    _handle_stdout_line(ln)
+
+            now = time.time()
+            if report and now - last_edit >= 2.0:
+                pct = re.findall(rb"(\d{1,3})%", chunk)
+                if pct:
+                    last_edit = now
+                    pct_val = min(100, int(pct[-1].decode()))
+                    cur_nm = os.path.basename(active_file) if active_file else os.path.basename(src)
+                    report(ui.transfer_card(
+                        "📦", "Extracting Archive", cur_nm,
+                        pct_val, 100,
+                        pct_override=pct_val,
+                        eta=f"elapsed {fmt_time(int(now - t0))}",
+                        size_text=f"<code>{fmtsz(src_sz)}</code> archive" if src_sz else None,
+                    ))
+
+        if streaming and line_buf.strip():
+            _handle_stdout_line(line_buf)
+        proc.wait()
+        err_thread.join(timeout=5)
+
+        if streaming:
+            # Flush the final extracted file AND any file 7z wrote that wasn't announced
+            if active_file:
+                _emit_ready(active_file)
+            if proc.returncode == 0:
+                for r, _, fs in os.walk(dest_dir):
+                    for fn in sorted(fs):
+                        _emit_ready(os.path.realpath(os.path.join(r, fn)))
+
+        if proc.returncode != 0:
+            stderr_str = b"".join(stderr_chunks).decode("utf-8", "ignore")
+            stdout_str = bytes(stdout_tail).decode("utf-8", "ignore")
+            raise RuntimeError(_format_7z_error(stderr_str, stdout_str))
+        return os.listdir(dest_dir) if os.path.isdir(dest_dir) else []
+    except BaseException:
+        # Ensure a SIGSTOP'd child is resumed before termination so it never zombies
+        if proc.poll() is None:
+            if hasattr(signal, "SIGCONT"):
+                try:
+                    os.kill(proc.pid, signal.SIGCONT)
+                except OSError:
+                    pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def extract_archive(src, dest_dir, password=None, report=None, cancelled=None,
+                    on_file_ready=None, has_inflight_fn=None):
     """Extract any single archive into dest_dir. Handles zip, rar, 7z, tar.*,
-    gz/bz2/xz/zst, iso, cab, etc. Automatically unpacks inner .tar from .tar.gz/.tar.zst."""
+    gz/bz2/xz/zst, iso, cab, etc. Automatically unpacks inner .tar from .tar.zst.
+    Supports streaming upload + disk backpressure via `on_file_ready`."""
     os.makedirs(dest_dir, exist_ok=True)
     low = os.path.basename(src).lower()
     magic = detect_archive_magic(src)
@@ -482,32 +784,58 @@ def extract_archive(src, dest_dir, password=None, report=None, cancelled=None):
     if (low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz"))
             or magic == "tar"):
         try:
-            return _safe_extract_tar(src, dest_dir, report=report, cancelled=cancelled)
+            return _safe_extract_tar(
+                src, dest_dir, report=report, cancelled=cancelled,
+                on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+            )
+        except state.CancelledError:
+            raise
         except Exception as e:
             logger.debug(f"tarfile failed for {src} ({e}) — trying 7z")
 
     # 2. Plain ZIP (fast stdlib, auto-falls back to 7z for AES-encrypted zips)
     if zipfile.is_zipfile(src) and magic != "rar" and magic != "rar5":
-        return _safe_extract_zip(src, dest_dir, password=password, report=report, cancelled=cancelled)
+        return _safe_extract_zip(
+            src, dest_dir, password=password, report=report, cancelled=cancelled,
+            on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+        )
 
-    # 3. Everything else (RAR/RAR5, 7z, tar.zst, cab, iso, wim, gz, bz2, xz, zst…)
-    entries = _extract_with_7z(src, dest_dir, password=password, report=report, cancelled=cancelled)
+    # 3. Single-stream compressed tar wrapper (.tar.zst, .tzst, .tar.lz, .tar.lzma):
+    # decompress first without streaming the intermediate .tar, then stream-extract the inner .tar!
+    is_tar_wrapper = low.endswith((".tar.zst", ".tzst", ".tar.lz", ".tar.lzma", ".tlz"))
+    entries = _extract_with_7z(
+        src, dest_dir, password=password, report=report, cancelled=cancelled,
+        on_file_ready=None if is_tar_wrapper else on_file_ready,
+        has_inflight_fn=None if is_tar_wrapper else has_inflight_fn,
+    )
 
-    # 4. If 7z unpacked a single compressed wrapper (.tar.gz / .tar.zst -> inner .tar),
-    # unpack the inner .tar automatically so the user gets the real files.
+    # 4. If 7z unpacked a single compressed wrapper (-> inner .tar), unpack it cleanly
     if len(entries) == 1:
         inner = os.path.join(dest_dir, entries[0])
         if os.path.isfile(inner) and (inner.lower().endswith(".tar") or detect_archive_magic(inner) == "tar"):
             try:
-                _safe_extract_tar(inner, dest_dir)
+                _safe_extract_tar(
+                    inner, dest_dir, report=report, cancelled=cancelled,
+                    on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+                )
                 os.remove(inner)
-                return os.listdir(dest_dir)
+                return os.listdir(dest_dir) if os.path.isdir(dest_dir) else []
+            except state.CancelledError:
+                raise
             except Exception as e:
                 logger.debug(f"inner tar unpack skipped for {inner}: {e}")
+    elif is_tar_wrapper and callable(on_file_ready):
+        # Not a tar inside after all — stream whatever 7z produced
+        for r, _, fs in os.walk(dest_dir):
+            for fn in sorted(fs):
+                fp = os.path.join(r, fn)
+                if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                    on_file_ready(fp)
     return entries
 
 
-def extract_multipart(anchor, dest_dir, password=None, report=None, cancelled=None):
+def extract_multipart(anchor, dest_dir, password=None, report=None, cancelled=None,
+                      on_file_ready=None, has_inflight_fn=None):
     """Multi-volume extraction: chains .part1.rar / .001 / .z01+.zip / .r00+.rar
     via 7z, and reassembles AzBot's raw byte-split .partNNN slices before unpacking."""
     if not shutil.which("7z"):
@@ -655,7 +983,10 @@ def extract_multipart(anchor, dest_dir, password=None, report=None, cancelled=No
                 )
 
     try:
-        return _extract_with_7z(src, dest_dir, password=password, report=report, cancelled=cancelled)
+        return _extract_with_7z(
+            src, dest_dir, password=password, report=report, cancelled=cancelled,
+            on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+        )
     finally:
         for t in temps:
             try:
@@ -665,12 +996,15 @@ def extract_multipart(anchor, dest_dir, password=None, report=None, cancelled=No
 
 
 def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=None,
-                        delete_archives=True):
+                        delete_archives=True, on_file_ready=None, has_inflight_fn=None):
     """Inspect all downloaded files under `src_dir`:
       • Groups any multi-volume sets per directory and unpacks each set once.
       • Unpacks every standalone archive (.rar/.zip/.7z/.tar.*/extensionless).
       • Moves non-archive files into `out_dir` preserving relative subdirs.
-      • Deletes each archive immediately after successful unpack (low-disk safety).
+      • When `on_file_ready` is provided, streams each extracted/plain file
+        immediately to the uploader (which deletes it after send) and pauses
+        extraction under low disk so ~1x disk space suffices.
+      • Deletes each archive immediately after unpack.
     Returns (archives_unpacked, errors_list)."""
     os.makedirs(out_dir, exist_ok=True)
     archives_done = 0
@@ -683,8 +1017,7 @@ def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=
         if rel_root == ".":
             rel_root = ""
 
-        # Group multi-volume sets within this directory
-        vol_groups = {}   # (base_lower, kind) -> [full_paths]
+        vol_groups = {}
         singles = []
         for fn in sorted(files):
             fp = os.path.join(root, fn)
@@ -697,7 +1030,6 @@ def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=
             else:
                 singles.append(fp)
 
-        # Attach .zip / .rar anchors to matching .zNN / .rNN groups
         remaining_singles = []
         for fp in singles:
             low = os.path.basename(fp).lower()
@@ -727,7 +1059,11 @@ def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=
                 target_dir = os.path.join(out_dir, rel_root, sub_name) if rel_root else os.path.join(out_dir, sub_name)
                 if report:
                     report(f"📦 Unpacking multipart <code>{anchor_nm[:60]}</code>…", force=True)
-                extract_multipart(anchor_fp, target_dir, password=password, report=report, cancelled=cancelled)
+                extract_multipart(
+                    anchor_fp, target_dir, password=password,
+                    report=report, cancelled=cancelled,
+                    on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+                )
                 archives_done += 1
                 if delete_archives:
                     for p in paths:
@@ -763,7 +1099,11 @@ def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=
                 try:
                     if report:
                         report(f"📦 Unpacking <code>{fn[:60]}</code>…", force=True)
-                    extract_archive(fp, target_dir, password=password, report=report, cancelled=cancelled)
+                    extract_archive(
+                        fp, target_dir, password=password,
+                        report=report, cancelled=cancelled,
+                        on_file_ready=on_file_ready, has_inflight_fn=has_inflight_fn,
+                    )
                     archives_done += 1
                     if delete_archives:
                         try:
@@ -776,7 +1116,6 @@ def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=
                     logger.warning(f"archive unpack failed for {fn}: {e}")
                     errors.append(f"{fn}: {e}")
             else:
-                # Non-archive file: move into out_dir preserving relative path
                 dst_dir = os.path.join(out_dir, rel_root) if rel_root else out_dir
                 os.makedirs(dst_dir, exist_ok=True)
                 dst = os.path.join(dst_dir, fn)
@@ -790,5 +1129,7 @@ def unpack_dir_archives(src_dir, out_dir, password=None, report=None, cancelled=
                     shutil.move(fp, dst)
                 except OSError:
                     shutil.copy2(fp, dst)
+                if callable(on_file_ready) and os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                    on_file_ready(dst)
 
     return archives_done, errors

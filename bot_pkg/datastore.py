@@ -360,6 +360,7 @@ def restore_all_local():
         ("seedr_tokens.json", os.path.join(config.DATA_DIR, "seedr_tokens.json"), "seedr_tokens"),
         ("rclone.conf", os.path.join(config.DATA_DIR, "rclone.conf"), "rclone_conf"),
         ("gallery-dl.conf", config.GDL_CONFIG_FILE, "gallery_dl_conf"),
+        ("net_config.json", os.path.join(config.DATA_DIR, "net_config.json"), "net_config"),
     ]
     for rname, lpath, tag in data_files:
         if not os.path.exists(lpath) and rname in root_items:

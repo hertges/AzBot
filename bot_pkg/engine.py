@@ -852,8 +852,8 @@ def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
         raise
     except Exception as e:
         low = str(e).lower()
-        if _nh.flaresolverr_enabled() and any(k in low for k in ("403", "code 22", "blocked", "cloudflare", "challenge")):
-            cf_ck, cf_ua = _nh.solve_challenge(url, existing_cookie_file=cookie_path)
+        if any(k in low for k in ("403", "code 22", "blocked", "cloudflare", "ddos", "challenge")):
+            cf_ck, cf_ua, _ = _nh.solve_waf_challenge(url, existing_cookie_file=cookie_path)
             if cf_ck:
                 try:
                     logger.info(f"[{task_id}] direct download retrying with FlareSolverr cookies")

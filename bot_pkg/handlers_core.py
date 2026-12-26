@@ -296,7 +296,8 @@ HELP = {
               "message deleted) · <code>/igtoken refresh</code> · <code>/igtoken status</code>\n"
               "<code>/seedrlogin [name]</code> — link Seedr via device code (saved to Drive)\n"
               "<code>/seedrlogin &lt;email&gt; &lt;pass&gt; [name]</code> — direct Seedr login (msg auto-deleted)\n"
-              "<code>/seedrlogin token &lt;tok&gt; [name]</code> — import a Seedr token"),
+              "<code>/seedrlogin token &lt;tok&gt; [name]</code> — import a Seedr token\n"
+              "<code>/proxy</code> — live proxy, FlareSolverr solver, User-Agent &amp; WAF tester"),
 }
 
 
@@ -375,9 +376,14 @@ def _cookie_list_text(chat_id):
     active = state.get_prefs(chat_id).get("active_cookie", "global")
     resolved = state.resolve_cookie_path(chat_id)
     rel = os.path.relpath(resolved, config._BASE_DIR) if resolved else "none (off)"
+    health_line = ""
+    if resolved:
+        h = state.cookie_health(resolved)
+        exp_warn = f" • ⚠️ <code>{h['expired']}</code> expired" if h["expired"] else ""
+        health_line = f"\n📊 Cookies: <code>{h['valid']}</code> active{exp_warn}"
     return (
         f"🍪 <b>Cookie profiles</b> — active: <code>{esc(active)}</code>\n"
-        f"📄 Using file: <code>{esc(rel)}</code>\n\n"
+        f"📄 Using file: <code>{esc(rel)}</code>{health_line}\n\n"
         "Tap a profile to switch, or ⚙️ to rename/delete."
     )
 
@@ -1567,7 +1573,7 @@ def queue_gdrive_job(client, message, file_id, dest, zip_output=False, rename=No
 
 def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                    zip_output=False, rename=None, folder=None, file_anchor=None,
-                   unzip_output=False, password=None, split_bytes=None):
+                   unzip_output=False, password=None, split_bytes=None, cleanup=True):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     try:
@@ -1847,8 +1853,9 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
         logger.exception(f"[{task_id}] gdrive job failed")
         throttled_edit(client, chat_id, msg_id, f"❌ Failed: <code>{esc(str(e)[:300])}</code>", force=True)
     finally:
-        state.drop_job(task_id)
-        shutil.rmtree(task_dir, ignore_errors=True)
+        if cleanup:
+            state.drop_job(task_id)
+            shutil.rmtree(task_dir, ignore_errors=True)
 
 
 def _drive_folder_overview(folder_id, account=None):
@@ -2112,6 +2119,28 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                                 f"📷 Instagram link — handed to <b>gallery-dl</b> "
                                 f"(job <code>{esc(sub_tid)}</code>).", force=True)
             return
+
+        # Batch support: if a Google Drive or Gofile/gallery-dl link arrived here
+        # (via run_batch_leech_job), run it inline instead of feeding it to yt-dlp.
+        _batch_fid = _gdrive_file_id(url)
+        if _batch_fid:
+            return run_gdrive_job(
+                client, chat_id, msg_id, _batch_fid, task_id, reply_to,
+                dest, zip_output=zip_output, rename=rename, folder=folder,
+                file_anchor=file_anchor, unzip_output=unzip_output,
+                password=password, split_bytes=split_bytes, cleanup=cleanup,
+            )
+        if not format_selector and not engine.is_direct_file_link(url):
+            from .handlers_subproc import is_gallery_dl_url, run_subprocess_job
+            from . import net_helpers as _nh_b
+            if _nh_b.is_gofile_url(url) or is_gallery_dl_url(url):
+                return run_subprocess_job(
+                    client, chat_id, msg_id, "gallery", url, task_id, reply_to,
+                    dest=dest, zip_output=zip_output, extra_args=extra_args,
+                    folder=folder, file_anchor=file_anchor,
+                    unzip_output=unzip_output, rename=rename,
+                    password=password, split_bytes=split_bytes, cleanup=cleanup,
+                )
         use_direct = engine.is_direct_file_link(url)
         probed_name = None
         if not use_direct and not known_site:
