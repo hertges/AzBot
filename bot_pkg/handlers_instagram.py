@@ -73,12 +73,8 @@ GDL_TUNING_ARGS = [
 _ig_proxy = os.environ.get("IG_PROXY", "").strip()
 
 def gdl_subprocess_env():
-    if not _ig_proxy:
-        return None
-    env = dict(os.environ)
-    env["HTTPS_PROXY"] = _ig_proxy
-    env["HTTP_PROXY"] = _ig_proxy
-    return env
+    from . import net_helpers
+    return net_helpers.subprocess_proxy_env("https://www.instagram.com/", tool="gallery")
 # Small pacing gap between archive types (posts → reels → stories → …) so a
 # multi-type run doesn't look like one continuous burst of requests to
 # Instagram — same spirit as the older bot's 1s gap between phases.
@@ -444,7 +440,8 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                                    task_id=task_id, folder=drive_folder,
                                    caption_prefix=f"{icon.get(archive_type, '📷')} {archive_type.title()}",
                                    quiet=True, max_workers=config.UPLOAD_WORKERS,
-                                   on_sent=lambda fp, fs: _edit_live(cur[0]))
+                                   on_sent=lambda fp, fs: _edit_live(cur[0]),
+                                   preserve_tree=False)
 
             logger.info(f"[{task_id}] /ig {archive_type} for @{username} starting (dest={dest})")
             cur[0] = archive_type

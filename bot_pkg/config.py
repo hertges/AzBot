@@ -152,7 +152,9 @@ DIRECT_FILE_EXT = (
     ".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".ts",
     ".mp3", ".flac", ".m4a", ".wav", ".ogg", ".opus",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
-    ".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz",
+    ".zip", ".rar", ".7z", ".tar", ".tgz", ".tbz2", ".txz", ".tzst",
+    ".gz", ".bz2", ".xz", ".zst", ".lz", ".lzma", ".lz4", ".cab", ".wim",
+    ".cbz", ".cbr", ".cb7", ".001", ".r00", ".z01",
     ".bin", ".iso", ".pdf", ".apk", ".exe", ".deb", ".rpm", ".epub",
 )
 
@@ -205,3 +207,13 @@ LOG_DIR = os.path.join(DATA_DIR, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 LOG_FILE = os.path.join(LOG_DIR, "bot.log")
 
+# ── Proxies, Anti-Bot & CAPTCHA/Cloudflare Solver ────────────────────────
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+YT_PROXY = os.environ.get("YT_PROXY", "").strip()
+IG_PROXY = os.environ.get("IG_PROXY", "").strip()
+GDL_PROXY = os.environ.get("GDL_PROXY", "").strip()
+GDL_USER_AGENT = os.environ.get("GDL_USER_AGENT", "").strip()
+YT_POT_SERVER = os.environ.get("YT_POT_SERVER", "").strip()
+YT_CONCURRENT_FRAGMENTS = max(1, min(16, int(os.environ.get("YT_CONCURRENT_FRAGMENTS", "4") or 4)))
+FLARESOLVERR_URL = os.environ.get("FLARESOLVERR_URL", "").strip()
+FLARESOLVERR_TIMEOUT = max(15, int(os.environ.get("FLARESOLVERR_TIMEOUT", "60") or 60))

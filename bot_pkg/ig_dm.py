@@ -268,7 +268,7 @@ def handle_event(entry):
 def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     """Download one link with gallery-dl, upload whatever lands, summarise."""
     from .dispatcher import LiveDispatcher
-    from .handlers_instagram import GDL_TUNING_ARGS  # lazy: avoids import cycle
+    from .handlers_instagram import GDL_TUNING_ARGS, gdl_subprocess_env  # lazy: avoids import cycle
 
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
@@ -276,7 +276,7 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
     # the master profile (gallery-dl writes back), never in task_dir.
     # MLTB-style direct cookie path (gallery-dl runs with cookies-update=false)
-    cookie = state.resolve_cookie_path(chat_id)
+    cookie = state.resolve_cookie_path(chat_id, url=url)
     try:
         # Shared-media attachments (in-app share button) arrive as signed
         # CDN URLs (scontent-*.cdninstagram.com / lookaside.fbsbx.com /
@@ -304,10 +304,11 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
         else:
             args = ["gallery-dl", "--dest", task_dir] + GDL_TUNING_ARGS
             if cookie:
-                args += ["--cookies", cookie]
+                args += ["--cookies", cookie, "-o", "extractor.cookies-update=false"]
             args.append(url)
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    universal_newlines=True, bufsize=1, start_new_session=True)
+                                    universal_newlines=True, bufsize=1, start_new_session=True,
+                                    env=gdl_subprocess_env())
             state.attach_proc(task_id, proc)
             for line in iter(proc.stdout.readline, ""):
                 if state.is_cancelled(task_id):

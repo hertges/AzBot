@@ -228,11 +228,32 @@ install_rclone() {
     command -v rclone >/dev/null 2>&1 && say "rclone installed successfully"
 }
 
+install_deno() {
+    if command -v deno >/dev/null 2>&1 || command -v node >/dev/null 2>&1; then
+        say "JS runtime (deno/node) already on server — skipping deno download"
+        return 0
+    fi
+    A=$(bin_arch); [ -n "$A" ] || return 0
+    mkdir -p "$CACHE"
+    case "$A" in
+        amd64) D="deno-x86_64-unknown-linux-gnu.zip" ;;
+        arm64) D="deno-aarch64-unknown-linux-gnu.zip" ;;
+    esac
+    say "deno/node missing — downloading static deno for YouTube JS challenges..."
+    if fetch "https://github.com/denoland/deno/releases/latest/download/$D" "$CACHE/$D"; then
+        unpack "$CACHE/$D" "$CACHE/deno" || true
+        find "$CACHE/deno" -type f -name deno -exec cp {} "$BIN/deno" \; 2>/dev/null
+        chmod +x "$BIN/deno" 2>/dev/null
+    fi
+    rm -rf "$CACHE"
+}
+
 install_ffmpeg
 install_aria2
 install_7z
 install_wget
 install_rclone
+install_deno
 
 if [ "$BOOTSTRAP_ONLY" = "1" ]; then
     exit 0

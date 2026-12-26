@@ -33,7 +33,8 @@ class LiveDispatcher:
     def __init__(self, client, chat_id, msg_id, task_dir, dest, reply_to=None, task_id=None,
                  max_workers=None, rename=None, folder=None,
                  caption_prefix=None, title=None, total_files=None, total_bytes=None,
-                 quiet=False, on_sent=None, topic_root=None, watch=True):
+                 quiet=False, on_sent=None, topic_root=None, watch=True,
+                 preserve_tree=True, split_bytes=None):
         self.client = client
         self.chat_id = chat_id
         self.msg_id = msg_id
@@ -51,6 +52,10 @@ class LiveDispatcher:
         self.task_id = task_id
         self.rename = rename
         self.folder = folder
+        self.preserve_tree = preserve_tree
+        self.split_bytes = split_bytes
+        self.drive_links = []
+        self.drive_ids = []
         # caption_prefix — prepended to every uploaded file's caption
         # (e.g. "📸 Posts" on IG archive runs).
         self.caption_prefix = caption_prefix
@@ -269,7 +274,7 @@ class LiveDispatcher:
             # a universally viewable file, sent as a looping animation.
             # GIFs can't ride photo+video albums either, so it still goes
             # alone — but as an animation, never a sticker.
-            if os.path.splitext(fpath)[1].lower() == ".webp":
+            if self.dest in ("telegram", "both") and os.path.splitext(fpath)[1].lower() == ".webp":
                 if uploader._is_animated_webp(fpath):
                     gif = os.path.splitext(fpath)[0] + ".gif"
                     if os.path.exists(gif):
@@ -403,7 +408,8 @@ class LiveDispatcher:
                 uploader.upload_to_telegram(self.client, self.chat_id, fpath, pmsg,
                                              reply_to=self.reply_to, task_id=self.task_id,
                                              video_meta=_meta, caption=cap,
-                                             progress_label=None if self.quiet else _label)
+                                             progress_label=None if self.quiet else _label,
+                                             split_bytes=self.split_bytes)
                 self._set_upload(None, 0, 0)   # clear upload line on completion
                 if os.path.splitext(fpath)[1].lower() in uploader.VIDEO_EXT and _meta:
                     self.quality = uploader._quality_line(_meta)
@@ -428,10 +434,25 @@ class LiveDispatcher:
                                    f"{progress_line('☁️', done, total, elapsed=now - _t0)}",
                                    markup=cancel_kb(self.task_id) if self.task_id else None,
                                    force=(done == total))
-                link = drive.upload_file(fpath, task_id=self.task_id,
-                                         rename=self.rename, folder=self.folder,
-                                         chat_id=self.chat_id, progress_cb=_dprog)
-                logger.info(f"uploaded to Drive: {fpath} -> {link}")
+                target_folder = self.folder
+                if self.preserve_tree and self.task_dir:
+                    try:
+                        rel_dir = os.path.relpath(os.path.dirname(fpath), self.task_dir)
+                        rel_dir = rel_dir.replace("\\", "/").strip("/")
+                        if rel_dir and rel_dir != "." and not rel_dir.startswith(".."):
+                            target_folder = f"{target_folder.strip('/')}/{rel_dir}" if target_folder else rel_dir
+                    except ValueError:
+                        pass
+                dinfo = drive.upload_file_full(fpath, task_id=self.task_id,
+                                               rename=self.rename, folder=target_folder,
+                                               chat_id=self.chat_id, progress_cb=_dprog)
+                if dinfo:
+                    with self._stats_lock:
+                        self.drive_links.append(dinfo["link"])
+                        self.drive_ids.append(dinfo["id"])
+                    logger.info(f"uploaded to Drive: {fpath} -> {dinfo['link']}")
+                else:
+                    raise RuntimeError("Drive upload returned nothing (account not configured?)")
             with self._stats_lock:
                 self.sent += 1
                 self.bytes_sent += fsize

@@ -589,6 +589,45 @@ def normalize_cookie_file(path):
 def has_cookies(chat_id, user_id=None):
     return bool(resolve_cookie_path(chat_id=chat_id, user_id=user_id))
 
+def cookie_health(path, host=None):
+    """Inspect a Netscape cookie file for total/expired entries (optionally filtered
+    to `host`). Returns {"total": int, "expired": int, "valid": int}."""
+    res = {"total": 0, "expired": 0, "valid": 0}
+    if not path or not os.path.isfile(path):
+        return res
+    h = (host or "").lower().lstrip(".")
+    if h.startswith("www."):
+        h = h[4:]
+    now = int(time.time())
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                dom = parts[0].strip().lower().lstrip(".")
+                if h and not (h == dom or h.endswith("." + dom) or dom.endswith("." + h)):
+                    continue
+                res["total"] += 1
+                try:
+                    exp = int(float(parts[4].strip() or 0))
+                except ValueError:
+                    exp = 0
+                if exp and exp < now:
+                    res["expired"] += 1
+                else:
+                    res["valid"] += 1
+    except OSError:
+        pass
+    return res
+
 
 @contextlib.contextmanager
 def temp_cookie_file(chat_id, use_cookies=True, user_id=None, url=None):
@@ -694,9 +733,10 @@ _unzip_multi = {}
 _unzip_multi_lock = threading.Lock()
 UNZIP_MULTI_TTL = 1800
 
-def set_unzip_multi(chat_id, dest, folder, status_id):
+def set_unzip_multi(chat_id, dest, folder, status_id, password=None):
     with _unzip_multi_lock:
         _unzip_multi[chat_id] = {"dest": dest, "folder": folder,
+                                  "password": password,
                                   "sources": [], "bytes": 0,
                                   "status_id": status_id, "ts": time.time()}
 
@@ -850,18 +890,31 @@ def pop_quality_session(token):
     return _quality_sessions.pop(token, None)
 
 class QualityExtra:
-    """Rename/folder tags attached to a picker session (kept separate so
-    the session dict shape stays stable)."""
+    """Global flags & auth metadata attached to a picker session."""
     _extra = {}
 
     @classmethod
-    def save(cls, token, rename=None, folder=None):
-        if rename or folder:
-            cls._extra[token] = {"rename": rename, "folder": folder}
+    def save(cls, token, rename=None, folder=None, unzip=False, password=None,
+             split_bytes=None, use_cookies=True):
+        cls._extra[token] = {
+            "rename": rename, "folder": folder, "unzip": bool(unzip),
+            "password": password, "split_bytes": split_bytes,
+            "use_cookies": bool(use_cookies),
+        }
+
+    @classmethod
+    def peek(cls, token):
+        return cls._extra.get(token, {
+            "rename": None, "folder": None, "unzip": False,
+            "password": None, "split_bytes": None, "use_cookies": True,
+        })
 
     @classmethod
     def take(cls, token):
-        return cls._extra.pop(token, {"rename": None, "folder": None})
+        return cls._extra.pop(token, {
+            "rename": None, "folder": None, "unzip": False,
+            "password": None, "split_bytes": None, "use_cookies": True,
+        })
 
 # Retry tokens for failed quality probes ("🔄 Retry" button)
 _retry_tokens = {}
