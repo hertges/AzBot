@@ -20,8 +20,8 @@ import tarfile
 import time
 import zipfile
 
-from . import config, state, log
-from .utils import fmtsz, zip_tail_ok
+from . import config, state, log, ui
+from .utils import fmtsz, fmt_time, smooth_speed, zip_tail_ok
 
 logger = log.get(__name__)
 
@@ -241,9 +241,10 @@ def is_archive_file(fpath, strict_office=False):
     return _probe_7z(fpath)
 
 
-def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000):
-    """ZipSlip-proof extraction using Python's zipfile. Falls back to 7z
-    automatically if the archive uses AES encryption (unsupported by stdlib)."""
+def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000,
+                      report=None, cancelled=None):
+    """ZipSlip-proof extraction using Python's zipfile with live chunked progress.
+    Falls back to 7z automatically if the archive uses AES encryption."""
     base = os.path.realpath(dest_dir)
     pwd_bytes = password.encode("utf-8") if password else None
     try:
@@ -261,13 +262,57 @@ def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000):
                 target = os.path.realpath(os.path.join(base, info.filename.replace("\\", "/").lstrip("/")))
                 if target != base and not target.startswith(base + os.sep):
                     raise RuntimeError(f"archive blocked: unsafe entry {info.filename[:80]}")
-            zf.extractall(dest_dir, pwd=pwd_bytes)
+
+            done_b = 0
+            samples = []
+            last_edit = 0.0
+            n_items = len(infos)
+            for idx, info in enumerate(infos, 1):
+                if cancelled and cancelled():
+                    raise state.CancelledError("cancelled by user")
+                rel = info.filename.replace("\\", "/").lstrip("/")
+                if not rel:
+                    continue
+                target = os.path.join(base, rel)
+                if info.is_dir():
+                    os.makedirs(target, exist_ok=True)
+                    continue
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with zf.open(info, "r", pwd=pwd_bytes) as src_fh, open(target, "wb") as dst_fh:
+                    while True:
+                        if cancelled and cancelled():
+                            raise state.CancelledError("cancelled by user")
+                        chunk = src_fh.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                        done_b += len(chunk)
+                        now = time.time()
+                        if report and (now - last_edit >= 2.0 or done_b == total):
+                            last_edit = now
+                            samples.append((done_b, now))
+                            if len(samples) > 6:
+                                samples.pop(0)
+                            spd = smooth_speed(samples)
+                            eta = None
+                            if total > done_b > 0 and len(samples) >= 2:
+                                dt = samples[-1][1] - samples[0][1]
+                                db = samples[-1][0] - samples[0][0]
+                                if dt > 0 and db > 0:
+                                    eta = fmt_time(int((total - done_b) / (db / dt)))
+                            report(ui.transfer_card(
+                                "📦", "Extracting ZIP", os.path.basename(rel),
+                                done_b, total,
+                                speed=spd if spd != "…" else None,
+                                eta=eta,
+                                extra_line=f"File <code>{idx}/{n_items}</code>",
+                            ), force=(done_b == total))
             return zf.namelist()
     except (NotImplementedError, RuntimeError) as e:
         low = str(e).lower()
         if "compression method is not supported" in low or "password required" in low or "bad password" in low:
             if shutil.which("7z"):
-                return _extract_with_7z(src, dest_dir, password=password)
+                return _extract_with_7z(src, dest_dir, password=password, report=report, cancelled=cancelled)
         if "password" in low:
             raise RuntimeError(
                 "Archive is password-protected (or wrong password). Pass <code>-p yourpassword</code>."
@@ -275,8 +320,8 @@ def _safe_extract_zip(src, dest_dir, password=None, max_entries=100000):
         raise
 
 
-def _safe_extract_tar(src, dest_dir, max_entries=100000):
-    """ZipSlip-proof tar / tar.gz / tar.bz2 / tar.xz extraction."""
+def _safe_extract_tar(src, dest_dir, max_entries=100000, report=None, cancelled=None):
+    """ZipSlip-proof tar / tar.gz / tar.bz2 / tar.xz extraction with live progress."""
     base = os.path.realpath(dest_dir)
     with tarfile.open(src, "r:*") as tf:
         members = tf.getmembers()
@@ -289,15 +334,54 @@ def _safe_extract_tar(src, dest_dir, max_entries=100000):
         safe_members = []
         for m in members:
             if m.issym() or m.islnk():
-                continue  # skip symlinks/hardlinks safely
+                continue
             target = os.path.realpath(os.path.join(base, m.name.replace("\\", "/").lstrip("/")))
             if target != base and not target.startswith(base + os.sep):
                 raise RuntimeError(f"archive blocked: unsafe entry {m.name[:80]}")
             safe_members.append(m)
-        try:
-            tf.extractall(dest_dir, members=safe_members, filter="data")
-        except TypeError:
-            tf.extractall(dest_dir, members=safe_members)
+
+        done_b = 0
+        samples = []
+        last_edit = 0.0
+        n_items = len(safe_members)
+        for idx, m in enumerate(safe_members, 1):
+            if cancelled and cancelled():
+                raise state.CancelledError("cancelled by user")
+            rel = m.name.replace("\\", "/").lstrip("/")
+            if not rel:
+                continue
+            target = os.path.join(base, rel)
+            if m.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            if not m.isfile():
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            src_fh = tf.extractfile(m)
+            if src_fh is None:
+                continue
+            with src_fh, open(target, "wb") as dst_fh:
+                while True:
+                    if cancelled and cancelled():
+                        raise state.CancelledError("cancelled by user")
+                    chunk = src_fh.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    dst_fh.write(chunk)
+                    done_b += len(chunk)
+                    now = time.time()
+                    if report and (now - last_edit >= 2.0 or done_b == total):
+                        last_edit = now
+                        samples.append((done_b, now))
+                        if len(samples) > 6:
+                            samples.pop(0)
+                        spd = smooth_speed(samples)
+                        report(ui.transfer_card(
+                            "📦", "Extracting TAR", os.path.basename(rel),
+                            done_b, total,
+                            speed=spd if spd != "…" else None,
+                            extra_line=f"File <code>{idx}/{n_items}</code>",
+                        ), force=(done_b == total))
         return [m.name for m in safe_members]
 
 
@@ -340,11 +424,22 @@ def _extract_with_7z(src, dest_dir, password=None, report=None, cancelled=None):
                     break
                 lf.write(chunk)
                 now = time.time()
-                if report and now - last_edit >= 4:
+                if report and now - last_edit >= 2.0:
                     pct = re.findall(rb"(\d{1,3})%", chunk)
                     if pct:
                         last_edit = now
-                        report(f"📦 Extracting — {pct[-1].decode()}%")
+                        pct_val = min(100, int(pct[-1].decode()))
+                        try:
+                            src_sz = os.path.getsize(src)
+                        except OSError:
+                            src_sz = 0
+                        report(ui.transfer_card(
+                            "📦", "Extracting Archive", os.path.basename(src),
+                            pct_val, 100,
+                            pct_override=pct_val,
+                            eta=f"elapsed {fmt_time(int(now - t0))}",
+                            size_text=f"<code>{fmtsz(src_sz)}</code> archive" if src_sz else None,
+                        ))
                 if time.time() - t0 > 14400:
                     proc.terminate()
                     raise RuntimeError("7z extraction timed out")
@@ -387,13 +482,13 @@ def extract_archive(src, dest_dir, password=None, report=None, cancelled=None):
     if (low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz"))
             or magic == "tar"):
         try:
-            return _safe_extract_tar(src, dest_dir)
+            return _safe_extract_tar(src, dest_dir, report=report, cancelled=cancelled)
         except Exception as e:
             logger.debug(f"tarfile failed for {src} ({e}) — trying 7z")
 
     # 2. Plain ZIP (fast stdlib, auto-falls back to 7z for AES-encrypted zips)
     if zipfile.is_zipfile(src) and magic != "rar" and magic != "rar5":
-        return _safe_extract_zip(src, dest_dir, password=password)
+        return _safe_extract_zip(src, dest_dir, password=password, report=report, cancelled=cancelled)
 
     # 3. Everything else (RAR/RAR5, 7z, tar.zst, cab, iso, wim, gz, bz2, xz, zst…)
     entries = _extract_with_7z(src, dest_dir, password=password, report=report, cancelled=cancelled)
@@ -463,6 +558,8 @@ def extract_multipart(anchor, dest_dir, password=None, report=None, cancelled=No
             src = os.path.join(run_dir, f"__concat_{m.group('base')}"[:150])
             temps.append(src)
             copied = 0
+            r_samples = []
+            r_last = 0.0
             with open(src, "wb") as out:
                 for _, p in siblings:
                     with open(p, "rb") as fh:
@@ -473,8 +570,18 @@ def extract_multipart(anchor, dest_dir, password=None, report=None, cancelled=No
                                 break
                             out.write(piece)
                             copied += len(piece)
-                            if report:
-                                report(f"🧩 Reassembling — {fmtsz(copied)} / {fmtsz(total_join)}")
+                            now = time.time()
+                            if report and (now - r_last >= 2.0 or copied == total_join):
+                                r_last = now
+                                r_samples.append((copied, now))
+                                if len(r_samples) > 6:
+                                    r_samples.pop(0)
+                                spd = smooth_speed(r_samples)
+                                report(ui.transfer_card(
+                                    "🧩", "Reassembling Parts", m.group("base"),
+                                    copied, total_join,
+                                    speed=spd if spd != "…" else None,
+                                ), force=(copied == total_join))
 
         if m.group("base").lower().endswith(".zip") and not zip_tail_ok(src):
             fixed = None

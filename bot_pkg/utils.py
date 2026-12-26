@@ -722,15 +722,62 @@ def split_dash_args(text):
     return head, extra
 
 
-def zip_dir(src, out):
+def zip_files(file_list, out, base_dir=None, progress_cb=None, cancelled=None):
+    """Stream-zip `file_list` into `out` in 4MB chunks, reporting live byte
+    progress via progress_cb(done_bytes, total_bytes, current_name) and
+    honoring cancellation between chunks."""
+    entries = []
+    total_bytes = 0
+    out_real = os.path.realpath(out)
+    for fp in file_list:
+        if not fp or not os.path.isfile(fp):
+            continue
+        if os.path.realpath(fp) == out_real:
+            continue
+        try:
+            sz = os.path.getsize(fp)
+        except OSError:
+            continue
+        arcname = os.path.relpath(fp, base_dir) if base_dir else os.path.basename(fp)
+        entries.append((fp, arcname, sz))
+        total_bytes += sz
+
+    done_bytes = 0
+    if progress_cb and entries:
+        progress_cb(0, total_bytes, entries[0][1])
+
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-        for root, _, files in os.walk(src):
-            for f in files:
-                fp = os.path.join(root, f)
-                if fp == out:
-                    continue
-                zf.write(fp, os.path.relpath(fp, src))
+        for fp, arcname, _sz in entries:
+            if cancelled and cancelled():
+                from . import state as _st
+                raise _st.CancelledError("zipping cancelled by user")
+            zinfo = zipfile.ZipInfo.from_file(fp, arcname)
+            zinfo.compress_type = zipfile.ZIP_DEFLATED
+            with open(fp, "rb") as src_fh, zf.open(zinfo, "w", force_zip64=True) as dst_fh:
+                while True:
+                    if cancelled and cancelled():
+                        from . import state as _st
+                        raise _st.CancelledError("zipping cancelled by user")
+                    chunk = src_fh.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    dst_fh.write(chunk)
+                    done_bytes += len(chunk)
+                    if progress_cb:
+                        progress_cb(done_bytes, total_bytes, os.path.basename(arcname))
+    if progress_cb and total_bytes > 0:
+        progress_cb(total_bytes, total_bytes, os.path.basename(out))
     return out
+
+
+def zip_dir(src, out, progress_cb=None, cancelled=None):
+    all_files = []
+    for root, _, files in os.walk(src):
+        for f in sorted(files):
+            fp = os.path.join(root, f)
+            if fp != out:
+                all_files.append(fp)
+    return zip_files(all_files, out, base_dir=src, progress_cb=progress_cb, cancelled=cancelled)
 
 # Streaming granularity for iter_split_parts: pieces are read/written in
 # 8MB slices so RAM stays flat no matter how big the part (the old

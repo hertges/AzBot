@@ -21,7 +21,7 @@ import zipfile
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from . import config, state, log, uploader, drive, archives, net_helpers
+from . import config, state, log, uploader, drive, archives, net_helpers, ui
 from .state import (
     CancelledError, set_unzip_multi, get_unzip_multi,
     add_unzip_multi_part, add_unzip_multi_url, pop_unzip_multi,
@@ -940,15 +940,17 @@ def run_unzip_drive_job(client, chat_id, msg_id, drive_folder_id, task_id, reply
             if state.is_cancelled(task_id):
                 return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
             nm = f["name"]
-            throttled_edit(
-                client, chat_id, msg_id,
-                f"⬇️ File {i}/{len(targets)} from Drive…\n<code>{esc(nm)}</code>",
-                markup=cancel_kb(task_id), force=True,
+            want_hint = int(f.get("size") or 0)
+            _dcb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "⬇️", f"Downloading from Drive ({i}/{len(targets)})",
+                filename=nm, total_hint=want_hint,
             )
+            _dcb(0, want_hint)
             local = os.path.join(dl_dir, safe_filename(nm, f"part_{i:03d}"))
             drive.download_file_content(
                 f["id"], local, task_id=task_id,
-                mime_type=f.get("mimeType"), account=src_acct,
+                mime_type=f.get("mimeType"), progress_cb=_dcb, account=src_acct,
             )
             want = int(f.get("size") or 0)
             got = os.path.getsize(local)
@@ -1168,7 +1170,15 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
                 if kind == "msg":
                     sub = os.path.join(work, f"m{i:03d}")
                     os.makedirs(sub, exist_ok=True)
-                    fp = client.download_media(obj, file_name=os.path.join(sub, ""))
+                    _mobj = obj.document or obj.video or obj.audio
+                    _mname = getattr(_mobj, "file_name", None) or f"media_{i}"
+                    _msize = int(getattr(_mobj, "file_size", 0) or 0)
+                    _tgcb = ui.make_progress_cb(
+                        client, chat_id, msg_id, task_id,
+                        "⬇️", f"Fetching Telegram Source ({i}/{total_src})",
+                        filename=_mname, total_hint=_msize,
+                    )
+                    fp = client.download_media(obj, file_name=os.path.join(sub, ""), progress=_tgcb)
                     if fp:
                         _base = os.path.basename(fp)
                         _dst = os.path.join(work, _base)
@@ -1214,17 +1224,22 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
             base = safe_filename(folder, "bundle") if folder else "bundle"
             zip_name = f"{base}-{stamp}.zip"
         zpath = os.path.join(task_dir, zip_name)
-        throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
-        zip_dir(work, zpath)
+        _zcb = ui.make_progress_cb(
+            client, chat_id, msg_id, task_id,
+            "📦", "Zipping Archive", filename=zip_name,
+        )
+        zip_dir(work, zpath, progress_cb=_zcb,
+                cancelled=lambda: state.is_cancelled(task_id))
 
         size = os.path.getsize(zpath)
-        throttled_edit(
-            client, chat_id, msg_id,
-            f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", force=True,
-        )
         if dest == "drive":
+            _ucb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "☁️", "Uploading to Drive", filename=zip_name, total_hint=size,
+            )
+            _ucb(0, size)
             info = drive.upload_file_full(
-                zpath, task_id=task_id, rename=zip_name,
+                zpath, progress_cb=_ucb, task_id=task_id, rename=zip_name,
                 folder=folder, chat_id=chat_id,
             )
             summary = f"✅ Zipped <code>{len(got)}</code> file(s) → ☁️ Drive"

@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from . import config, state, drive, log
+from . import config, state, drive, log, ui
 from .utils import esc, safe_filename, throttled_edit, cancel_kb
 
 logger = log.get(__name__)
@@ -230,7 +230,7 @@ def download_gofile(url, dest_dir, chat_id=None, msg_id=None, task_id=None,
         items = []
         ntype = node.get("type")
         if ntype == "file" and node.get("link"):
-            items.append((node["link"], safe_filename(node.get("name"), f"{cid}.bin"), rel_dir))
+            items.append((node["link"], safe_filename(node.get("name"), f"{cid}.bin"), rel_dir, int(node.get("size") or 0)))
             return items
 
         folder_name = safe_filename(node.get("name"), "")
@@ -243,7 +243,7 @@ def download_gofile(url, dest_dir, chat_id=None, msg_id=None, task_id=None,
                 sub_rel = os.path.join(cur_rel, safe_filename(child.get("name"), child["id"]))
                 items.extend(_collect(child["id"], sub_rel))
             elif child.get("link"):
-                items.append((child["link"], safe_filename(child.get("name"), "file.bin"), cur_rel))
+                items.append((child["link"], safe_filename(child.get("name"), "file.bin"), cur_rel, int(child.get("size") or 0)))
         return items
 
     entries = _collect(content_id)
@@ -251,29 +251,32 @@ def download_gofile(url, dest_dir, chat_id=None, msg_id=None, task_id=None,
         return []
 
     downloaded = []
-    for idx, (dl_url, fname, rel_dir) in enumerate(entries, 1):
+    for idx, (dl_url, fname, rel_dir, size_hint) in enumerate(entries, 1):
         if task_id and state.is_cancelled(task_id):
             raise state.CancelledError("cancelled by user")
         out_sub = os.path.join(dest_dir, rel_dir) if rel_dir else dest_dir
         os.makedirs(out_sub, exist_ok=True)
         out_path = os.path.join(out_sub, fname)
-        if client and chat_id and msg_id:
-            throttled_edit(
-                client, chat_id, msg_id,
-                f"⬇️ <b>Gofile</b> ({idx}/{len(entries)})\n<code>{esc(fname[:70])}</code>",
-                markup=cancel_kb(task_id) if task_id else None,
-                force=(idx == 1),
-            )
+        prog_cb = ui.make_progress_cb(
+            client, chat_id, msg_id, task_id,
+            "⬇️", f"Downloading from Gofile ({idx}/{len(entries)})",
+            filename=fname, total_hint=size_hint,
+        )
         part_path = out_path + ".part"
         try:
             with sess.get(dl_url, stream=True, timeout=(20, 120)) as resp:
                 resp.raise_for_status()
+                tot_b = int(resp.headers.get("content-length") or size_hint or 0)
+                done_b = 0
+                prog_cb(0, tot_b)
                 with open(part_path, "wb") as fh:
                     for chunk in resp.iter_content(chunk_size=1024 * 1024):
                         if task_id and state.is_cancelled(task_id):
                             raise state.CancelledError("cancelled by user")
                         if chunk:
                             fh.write(chunk)
+                            done_b += len(chunk)
+                            prog_cb(done_b, tot_b)
             os.replace(part_path, out_path)
             downloaded.append(out_path)
         except BaseException:
@@ -326,14 +329,16 @@ def fetch_source_to_dir(url, dest_dir, chat_id, msg_id, task_id, client,
         else:
             fname = safe_filename(meta.get("name"), f"{fid}.bin")
             out_fp = os.path.join(dest_dir, fname)
-            throttled_edit(
-                client, chat_id, msg_id,
-                f"⬇️ <b>Downloading from Drive…</b>\n<code>{esc(fname[:70])}</code>",
-                markup=cancel_kb(task_id), force=True,
+            expected_sz = int(meta.get("size") or 0)
+            prog_cb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "⬇️", "Downloading from Drive",
+                filename=fname, total_hint=expected_sz,
             )
+            prog_cb(0, expected_sz)
             drive.download_file_content(
                 fid, out_fp, task_id=task_id,
-                mime_type=meta.get("mimeType"), account=src_acct,
+                mime_type=meta.get("mimeType"), progress_cb=prog_cb, account=src_acct,
             )
         return _list_real_files(dest_dir)
 
@@ -358,11 +363,15 @@ def fetch_source_to_dir(url, dest_dir, chat_id, msg_id, task_id, client,
                 env=_gdl_env_for(url),
             )
             state.attach_proc(task_id, proc)
-            for line in iter(proc.stdout.readline, ""):
-                if state.is_cancelled(task_id):
-                    break
-                gdl_log.append(line.rstrip())
-            proc.wait()
+            with ui.DirectoryProgressMonitor(
+                client, chat_id, msg_id, task_id, dest_dir,
+                stage_icon="⬇️", stage_title="Downloading via gallery-dl",
+            ):
+                for line in iter(proc.stdout.readline, ""):
+                    if state.is_cancelled(task_id):
+                        break
+                    gdl_log.append(line.rstrip())
+                proc.wait()
             if state.is_cancelled(task_id):
                 raise state.CancelledError("cancelled by user")
             got_files = _list_real_files(dest_dir)
@@ -389,11 +398,15 @@ def fetch_source_to_dir(url, dest_dir, chat_id, msg_id, task_id, client,
                                 env=_gdl_env_for(url),
                             )
                             state.attach_proc(task_id, proc2)
-                            for line in iter(proc2.stdout.readline, ""):
-                                if state.is_cancelled(task_id):
-                                    break
-                                gdl_log.append(line.rstrip())
-                            proc2.wait()
+                            with ui.DirectoryProgressMonitor(
+                                client, chat_id, msg_id, task_id, dest_dir,
+                                stage_icon="⬇️", stage_title="Downloading via gallery-dl (CF solved)",
+                            ):
+                                for line in iter(proc2.stdout.readline, ""):
+                                    if state.is_cancelled(task_id):
+                                        break
+                                    gdl_log.append(line.rstrip())
+                                proc2.wait()
                             if state.is_cancelled(task_id):
                                 raise state.CancelledError("cancelled by user")
                             got_files = _list_real_files(dest_dir)

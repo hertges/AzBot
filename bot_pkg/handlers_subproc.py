@@ -543,6 +543,15 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             last_walk = [0.0]
             t_start = time.time()
             torrent_name = ""
+            dir_mon = None
+            if cmd in ("gallery", "clone"):
+                dir_mon = ui.DirectoryProgressMonitor(
+                    client, chat_id, msg_id, task_id, task_dir,
+                    stage_icon="🖼️" if cmd == "gallery" else "🌐",
+                    stage_title="gallery-dl Downloading" if cmd == "gallery" else "Mirroring Website",
+                    disp=disp,
+                    last_activity=last_activity,
+                ).start()
             try:
                 for line in iter(proc.stdout.readline, ""):
                     last_activity[0] = time.time()
@@ -590,27 +599,15 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                             markup=cancel_kb(task_id),
                         )
                     elif cmd == "gallery":
-                        # gallery-dl emits NO percentage (total unknown), so a
-                        # fake bar would lie — show a live count+size tracker
-                        # straight from the download dir instead (cheap walk).
+                        # Live progress bar & byte-growth tracking are driven by dir_mon;
+                        # keep disk backpressure active here when Drive upload lags downloads.
                         if time.time() - last_walk[0] < 3:
                             continue
                         last_walk[0] = time.time()
-                        # DISK BACKPRESSURE: when Drive-upload (1 concurrent)
-                        # lags the downloader, the backlog eats disk. If free
-                        # space is critical, PAUSE progress polling (the
-                        # process keeps running; this loop just stops
-                        # pretending everything is fine) and keep warning until
-                        # the upload side drains enough of the backlog. Killing
-                        # the job would waste hours of fetch work; waiting is
-                        # correct because uploads delete files as they go.
                         waited = 0
                         while (state.disk_free_mb() < config.MIN_FREE_MB
                                and not state.is_cancelled(task_id)):
                             waited += 5
-                            # keep the stall watchdog fed while we pause —
-                            # gallery-dl blocking on a full pipe is intended
-                            # backpressure, not a stall
                             last_activity[0] = time.time()
                             if waited % 30 == 5:
                                 throttled_edit(client, chat_id, msg_id,
@@ -618,24 +615,11 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                                                f"waiting for uploads to drain the backlog…",
                                                markup=cancel_kb(task_id), force=True)
                             time.sleep(5)
-                        n_files, n_bytes = 0, 0
-                        for r, _, fs in os.walk(task_dir):
-                            for f in fs:
-                                try:
-                                    n_bytes += os.path.getsize(os.path.join(r, f))
-                                    n_files += 1
-                                except OSError:
-                                    pass
-                        last = line.strip()[:120]
-                        throttled_edit(client, chat_id, msg_id,
-                                       f"🖼️ gallery-dl — 📥 <b>{n_files}</b> file(s) • {fmtsz(n_bytes)}"
-                                       + (f"\n<code>{esc(last)}</code>" if last else ""),
-                                       markup=cancel_kb(task_id))
-                    elif cmd == "clone":
-                        throttled_edit(client, chat_id, msg_id, f"🌐 Mirroring…\n<code>{esc(line.strip()[:120])}</code>",
-                                        markup=cancel_kb(task_id))
             except (AttributeError, ValueError):
                 pass  # stdout closed by /cancel teardown — expected
+            finally:
+                if dir_mon is not None:
+                    dir_mon.stop()
 
             proc.wait()
             logger.info(f"[{task_id}] /{cmd} process exited with code {proc.returncode}")
@@ -723,11 +707,16 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                             env=_gdl_env_for(url),
                         )
                         state.attach_proc(task_id, p2)
-                        for ln in iter(p2.stdout.readline, ""):
-                            if state.is_cancelled(task_id):
-                                break
-                            full_log.append(ln.rstrip())
-                        p2.wait()
+                        with ui.DirectoryProgressMonitor(
+                            client, chat_id, msg_id, task_id, task_dir,
+                            stage_icon="🖼️", stage_title="gallery-dl Downloading (CF solved)",
+                            disp=disp,
+                        ):
+                            for ln in iter(p2.stdout.readline, ""):
+                                if state.is_cancelled(task_id):
+                                    break
+                                full_log.append(ln.rstrip())
+                            p2.wait()
                     finally:
                         try:
                             os.remove(cf_ck)
@@ -847,7 +836,12 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                 _zname = f"{folder or task_id}.zip"
             zpath = os.path.join(config.DOWNLOAD_DIR, f"{task_id}_{_zname}")
             try:
-                zip_dir(task_dir, zpath)
+                _zcb = ui.make_progress_cb(
+                    client, chat_id, msg_id, task_id,
+                    "📦", "Zipping Archive", filename=_zname,
+                )
+                zip_dir(task_dir, zpath, progress_cb=_zcb,
+                        cancelled=lambda: state.is_cancelled(task_id))
                 zip_size = os.path.getsize(zpath)
                 throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(zip_size)}</code>)", markup=cancel_kb(task_id), force=True)
                 done_kb = None
@@ -857,7 +851,12 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                                                 reply_to=file_anchor, task_id=task_id,
                                                 split_bytes=split_bytes)
                 elif dest == "drive" and drive.enabled():
-                    info = drive.upload_file_full(zpath, task_id=task_id,
+                    _ucb = ui.make_progress_cb(
+                        client, chat_id, msg_id, task_id,
+                        "☁️", "Uploading to Drive", filename=rename or _zname,
+                        total_hint=zip_size,
+                    )
+                    info = drive.upload_file_full(zpath, progress_cb=_ucb, task_id=task_id,
                                                   rename=rename or _zname,
                                                   folder=folder, chat_id=chat_id)
                     if info:

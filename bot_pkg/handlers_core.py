@@ -1420,11 +1420,15 @@ def run_telegram_media_job(client, chat_id, msg_id, media_msg, task_id, reply_to
             # reading it (the ENOENT-on-upload crash). Send as-is.
             pass
         elif zip_output:
-            throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
-            import zipfile
+            from .utils import zip_files as _zip_files
             zpath = os.path.join(task_dir, os.path.splitext(os.path.basename(fpath))[0] + ".zip")
-            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-                zf.write(fpath, os.path.basename(fpath))
+            _zcb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "📦", "Zipping", filename=os.path.basename(zpath),
+                total_hint=os.path.getsize(fpath),
+            )
+            _zip_files([fpath], zpath, progress_cb=_zcb,
+                       cancelled=lambda: state.is_cancelled(task_id))
             os.remove(fpath)
             fpath = zpath
 
@@ -1437,8 +1441,14 @@ def run_telegram_media_job(client, chat_id, msg_id, media_msg, task_id, reply_to
                                         reply_to=file_anchor, task_id=task_id,
                                         split_bytes=split_bytes)
         else:
-            throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
-            info = drive.upload_file_full(fpath, task_id=task_id, rename=rename, folder=folder, chat_id=chat_id)
+            _ucb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "☁️", "Uploading to Drive", filename=rename or os.path.basename(fpath),
+                total_hint=size,
+            )
+            _ucb(0, size)
+            info = drive.upload_file_full(fpath, progress_cb=_ucb, task_id=task_id,
+                                          rename=rename, folder=folder, chat_id=chat_id)
             if info:
                 links.append(info["link"])
                 file_kb = mk_kb(info, [[
@@ -1606,9 +1616,11 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                     last_cb[0] = now
                     throttled_edit(
                         client, chat_id, msg_id,
-                        f"⚡ <b>Mirroring {esc(meta.get('name', 'folder'))}</b>\n"
-                        f"📄 <b>{copied}</b>/{ov['files'] or '?'} files • 📦 <code>{fmtsz(cbytes)}</code>\n"
-                        f"<code>{esc(str(cur_name)[:70])}</code>",
+                        ui.transfer_card(
+                            "⚡", f"Mirroring {meta.get('name', 'folder')[:40]}",
+                            cur_name, copied, ov["files"],
+                            size_text=f"<code>{copied}</code> / <code>{ov['files'] or '?'}</code> files • <code>{fmtsz(cbytes)}</code>",
+                        ),
                         markup=cancel_kb(task_id),
                     )
                 res = drive.copy_folder_recursive(
@@ -1735,27 +1747,31 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 )
 
         if zip_output:
-            throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
-            import zipfile
+            from .utils import zip_files as _zip_files
             zpath = os.path.join(config.DOWNLOAD_DIR, f"{task_id}.zip")
             try:
-                with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-                    for fp in entries:
-                        zf.write(fp, os.path.relpath(fp, task_dir))
-                # size/info/done_kb MUST be initialized here: the summary
-                # below reads all three, but `size` was never assigned in
-                # this branch (NameError) and info/done_kb only existed on
-                # the Drive path (UnboundLocalError for Telegram dest).
+                _zcb = ui.make_progress_cb(
+                    client, chat_id, msg_id, task_id,
+                    "📦", "Zipping", filename=rename or f"{meta.get('name', task_id)}.zip",
+                )
+                _zip_files(entries, zpath, base_dir=task_dir, progress_cb=_zcb,
+                           cancelled=lambda: state.is_cancelled(task_id))
                 size = os.path.getsize(zpath)
                 info = None
                 done_kb = None
-                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", force=True)
                 if dest == "telegram":
                     uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
-                                                reply_to=file_anchor, task_id=task_id)
+                                                reply_to=file_anchor, task_id=task_id,
+                                                split_bytes=split_bytes)
                 else:
-                    info = drive.upload_file_full(zpath, task_id=task_id, rename=rename,
-                                                  folder=folder, chat_id=chat_id)
+                    _ucb = ui.make_progress_cb(
+                        client, chat_id, msg_id, task_id,
+                        "☁️", "Uploading to Drive", filename=rename or os.path.basename(zpath),
+                        total_hint=size,
+                    )
+                    _ucb(0, size)
+                    info = drive.upload_file_full(zpath, progress_cb=_ucb, task_id=task_id,
+                                                  rename=rename, folder=folder, chat_id=chat_id)
                     if info:   # was the only Drive card with no buttons at all
                         done_kb = mk_kb(info, [[
                             InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{info['id']}"),
@@ -1798,9 +1814,14 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 uploader.upload_to_telegram(client, chat_id, fpath, msg_id,
                                             reply_to=file_anchor, task_id=task_id)
             else:
-                throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
-                info = drive.upload_file_full(fpath, task_id=task_id, rename=rename,
-                                               folder=folder, chat_id=chat_id)
+                _ucb = ui.make_progress_cb(
+                    client, chat_id, msg_id, task_id,
+                    "☁️", "Uploading to Drive", filename=rename or os.path.basename(fpath),
+                    total_hint=size,
+                )
+                _ucb(0, size)
+                info = drive.upload_file_full(fpath, progress_cb=_ucb, task_id=task_id,
+                                              rename=rename, folder=folder, chat_id=chat_id)
                 if info:
                     link = info["link"]
                     done_kb = mk_kb(info, [[
@@ -1925,24 +1946,21 @@ def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_
                 fname = safe_filename(f.get("name"), f["id"])
                 expected_total = int(f.get("size") or 0)
 
-                def _dprog(done, ctotal, _n=[0], _fname=fname, _total=expected_total):
-                    # ctotal can read 0 on early chunks — fall back to the
-                    # Drive listing's known file size so the bar never shows
-                    # the bogus "176 MB / 0 B"
-                    if disp is None:
-                        return
-                    now = time.time()
-                    if now - _n[0] < 1.5 and done != _total:
-                        return
-                    _n[0] = now
-                    disp._set_download(_fname, done, ctotal or _total)
-
                 if disp is not None:
+                    def _dprog(done, ctotal, _n=[0], _fname=fname, _total=expected_total):
+                        now = time.time()
+                        if now - _n[0] < 1.5 and done != _total:
+                            return
+                        _n[0] = now
+                        disp._set_download(_fname, done, ctotal or _total)
                     disp._set_download(fname, 0, expected_total, force=True)
                 else:
-                    throttled_edit(client, chat_id, msg_id,
-                                   f"⬇️ <b>Downloading from Drive…</b>\n<code>{esc(fname)}</code>",
-                                   markup=cancel_kb(task_id))
+                    _dprog = ui.make_progress_cb(
+                        client, chat_id, msg_id, task_id,
+                        "⬇️", "Downloading from Drive",
+                        filename=fname, total_hint=expected_total,
+                    )
+                    _dprog(0, expected_total)
                 try:
                     drive.download_file_content(
                         f["id"], os.path.join(local_dir, fname),
@@ -2140,22 +2158,28 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                 if not files:
                     return throttled_edit(client, chat_id, msg_id,
                                           "❌ Playlist had no downloadable entries.", force=True)
-                throttled_edit(client, chat_id, msg_id,
-                               f"📦 Zipping {len(files)} item(s)…", force=True)
-                import zipfile
-                # zip name from the playlist title — entries are "NN - Title"
+                from .utils import zip_files as _zip_files
                 stem = re.sub(r"^\d+\s*[-.]\s*", "",
                               os.path.splitext(os.path.basename(files[0]))[0]) or task_id
                 zpath = os.path.join(task_dir, f"{stem}.zip")
-                with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-                    for fp in files:
-                        zf.write(fp, os.path.basename(fp))
+                _zcb = ui.make_progress_cb(
+                    client, chat_id, msg_id, task_id,
+                    "📦", f"Zipping {len(files)} item(s)", filename=f"{stem}.zip",
+                )
+                _zip_files(files, zpath, progress_cb=_zcb,
+                           cancelled=lambda: state.is_cancelled(task_id))
                 size = os.path.getsize(zpath)
                 links = []
                 file_kb = None
                 if dest == "drive":
-                    throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
-                    dinfo = drive.upload_file_full(zpath, task_id=task_id, rename=rename, folder=folder, chat_id=chat_id)
+                    _ucb = ui.make_progress_cb(
+                        client, chat_id, msg_id, task_id,
+                        "☁️", "Uploading to Drive", filename=rename or os.path.basename(zpath),
+                        total_hint=size,
+                    )
+                    _ucb(0, size)
+                    dinfo = drive.upload_file_full(zpath, progress_cb=_ucb, task_id=task_id,
+                                                   rename=rename, folder=folder, chat_id=chat_id)
                     if dinfo:
                         links.append(dinfo["link"])
                         file_kb = mk_kb(dinfo, [[InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{dinfo['id']}")]])
@@ -2261,11 +2285,15 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
             # reading it (the ENOENT-on-upload crash). Send as-is.
             pass
         elif zip_output:
-            throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
-            import zipfile
+            from .utils import zip_files as _zip_files
             zpath = os.path.join(task_dir, os.path.splitext(os.path.basename(fpath))[0] + ".zip")
-            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-                zf.write(fpath, os.path.basename(fpath))
+            _zcb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "📦", "Zipping", filename=os.path.basename(zpath),
+                total_hint=os.path.getsize(fpath),
+            )
+            _zip_files([fpath], zpath, progress_cb=_zcb,
+                       cancelled=lambda: state.is_cancelled(task_id))
             os.remove(fpath)
             fpath = zpath
 
@@ -2315,9 +2343,14 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                 except Exception:
                     pass
         elif dest == "drive":
-            throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
-            dinfo = drive.upload_file_full(fpath, task_id=task_id, rename=rename,
-                                           folder=folder, chat_id=chat_id)
+            _ucb = ui.make_progress_cb(
+                client, chat_id, msg_id, task_id,
+                "☁️", "Uploading to Drive", filename=rename or os.path.basename(fpath),
+                total_hint=size, prefix_fn=progress_prefix_fn,
+            )
+            _ucb(0, size)
+            dinfo = drive.upload_file_full(fpath, progress_cb=_ucb, task_id=task_id,
+                                           rename=rename, folder=folder, chat_id=chat_id)
             if dinfo:
                 links.append(dinfo["link"])
                 file_kb = mk_kb(dinfo, [[

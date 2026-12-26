@@ -2,8 +2,8 @@ import os, re, time, threading, subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pyrogram.errors import FloodWait
 
-from . import state, uploader, drive, log
-from .utils import throttled_edit, fix_unknown_ext, cancel_kb, fmtsz, esc
+from . import state, uploader, drive, log, ui
+from .utils import throttled_edit, fix_unknown_ext, cancel_kb, fmtsz, esc, pbar
 
 logger = log.get(__name__)
 
@@ -197,22 +197,32 @@ class LiveDispatcher:
         return line
 
     def _render(self, speed=""):
-        """ONE coherent view of the overlap: folder position + upload line +
-        download line. Both progress feeders (upload callbacks AND the Drive
-        download callback) render through here — so the message never
-        flickers between separate "downloading" and "uploading" texts."""
+        """ONE coherent view of the overlap: folder position + upload bar +
+        download bar. Both progress feeders render through here so the message
+        always shows real visual progress bars without flickering."""
         lines = []
         hdr = self.header_text()
         if hdr:
             lines.append(hdr)
         if self._up_state:
             name, done, total = self._up_state
-            bar = f"{fmtsz(done)} / {fmtsz(total)}" if total else fmtsz(done)
-            lines.append(f"⬆️ <code>{esc(name)}</code> — {bar}" + (f" ⚡ {speed}" if speed else ""))
+            if total and total > 0:
+                pct = max(0.0, min(100.0, done / total * 100.0))
+                bar_txt = f"{pbar(pct, 10)} <b>{pct:.0f}%</b> • <code>{fmtsz(done)}</code> / <code>{fmtsz(total)}</code>"
+            else:
+                bar_txt = f"{ui.pulse_bar(int(time.time()), 10)} • <code>{fmtsz(done)}</code>"
+            lines.append(
+                f"⬆️ <code>{esc(str(name)[:60])}</code>\n"
+                f"   {bar_txt}" + (f" • ⚡ <code>{esc(speed)}</code>" if speed else "")
+            )
         if self._dl_state:
             name, done, total = self._dl_state
-            bar = f"{fmtsz(done)} / {fmtsz(total)}" if total else fmtsz(done)
-            lines.append(f"⬇️ <code>{esc(name)}</code> — {bar}")
+            if total and total > 0:
+                pct = max(0.0, min(100.0, done / total * 100.0))
+                bar_txt = f"{pbar(pct, 10)} <b>{pct:.0f}%</b> • <code>{fmtsz(done)}</code> / <code>{fmtsz(total)}</code>"
+            else:
+                bar_txt = f"{ui.pulse_bar(int(time.time()), 10)} • <code>{fmtsz(done)}</code>"
+            lines.append(f"⬇️ <code>{esc(str(name)[:60])}</code>\n   {bar_txt}")
         return "\n".join(lines) or "☁️ Working…"
 
     def _set_upload(self, name, done, total, speed=""):
@@ -420,20 +430,37 @@ class LiveDispatcher:
                 _t0 = _t.time()
                 last = [0.0]
 
+                _dsamples = []
                 def _dprog(done, total, _n=[0]):
                     if self.quiet:
                         return
                     now = _t.time()
-                    if now - last[0] < 1.5 and done != total:
+                    tot = int(total or fsize or 0)
+                    if now - last[0] < 1.8 and (not tot or done < tot):
                         return
                     last[0] = now
+                    _dsamples.append((done, now))
+                    if len(_dsamples) > 6:
+                        _dsamples.pop(0)
+                    from .utils import smooth_speed as _ss, fmt_time as _ft
+                    spd = _ss(_dsamples)
+                    eta_s = None
+                    if tot > done > 0 and len(_dsamples) >= 2:
+                        dt = _dsamples[-1][1] - _dsamples[0][1]
+                        db = _dsamples[-1][0] - _dsamples[0][0]
+                        if dt > 0 and db > 0:
+                            eta_s = _ft(int((tot - done) / (db / dt)))
                     hdr = self.header_text()
-                    throttled_edit(self.client, self.chat_id, self.msg_id,
-                                   ((hdr + "\n") if hdr else "")
-                                   + f"☁️ <b>Uploading to Drive</b>\n"
-                                   f"{progress_line('☁️', done, total, elapsed=now - _t0)}",
+                    text = ui.transfer_card(
+                        "☁️", "Uploading to Drive", os.path.basename(fpath),
+                        done, tot,
+                        speed=spd if spd != "…" else None,
+                        eta=eta_s,
+                        prefix=hdr or None,
+                    )
+                    throttled_edit(self.client, self.chat_id, self.msg_id, text,
                                    markup=cancel_kb(self.task_id) if self.task_id else None,
-                                   force=(done == total))
+                                   force=(tot > 0 and done >= tot))
                 target_folder = self.folder
                 if self.preserve_tree and self.task_dir:
                     try:

@@ -10,7 +10,7 @@ logger = log.get(__name__)
 CancelledError = state.CancelledError
 
 # Percentage optional: aria2c omits "(NN%)" during magnet-metadata fetch.
-ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?.*?DL:([\d.]+\w+)")
+ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?(?:.*?DL:([\d.]+\w+))?")
 
 _ARIA2_UNITS = {"B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3,
                 "TIB": 1024 ** 4, "KB": 1000, "MB": 1000 ** 2,
@@ -991,7 +991,7 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
             prefix = progress_prefix_fn() if progress_prefix_fn else ""
             text = ui.transfer_card(
                 "⬇️", "Downloading", fname, done_b, total_b,
-                speed=f"{spd}/s",
+                speed=f"{spd}/s" if spd else None,
                 extra_line=esc(label) if label else None,
                 prefix=prefix or None,
             )

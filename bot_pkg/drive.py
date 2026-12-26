@@ -860,19 +860,39 @@ def download_file_content(file_id, dest_path, task_id=None, mime_type=None, prog
             except OSError:
                 pass
             from . import engine as _eng
-            for line in iter(proc.stdout.readline, ""):
-                if task_id and state.is_cancelled(task_id):
-                    proc.terminate()
-                    raise state.CancelledError("cancelled by user")
-                if progress_cb:
-                    m = _eng.ARIA2_PROGRESS_RE.search(line)
-                    if m:
+            _aria_saw_prog = [False]
+            _aria_stop = threading.Event()
+            if progress_cb:
+                # Fallback poller in case aria2c buffers summary output on a non-TTY pipe
+                def _poll_part():
+                    while not _aria_stop.wait(2.0):
+                        if _aria_saw_prog[0]:
+                            return
+                        if task_id and state.is_cancelled(task_id):
+                            return
                         try:
-                            done_b = int(_eng._parse_aria2_size(m.group(1)))
-                            tot_b = int(_eng._parse_aria2_size(m.group(2)))
-                            progress_cb(done_b, tot_b)
+                            if os.path.exists(partial):
+                                progress_cb(os.path.getsize(partial), 0)
                         except Exception:
                             pass
+                threading.Thread(target=_poll_part, daemon=True, name="az-drv-dlmon").start()
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    if task_id and state.is_cancelled(task_id):
+                        proc.terminate()
+                        raise state.CancelledError("cancelled by user")
+                    if progress_cb:
+                        m = _eng.ARIA2_PROGRESS_RE.search(line)
+                        if m:
+                            try:
+                                done_b = int(_eng._parse_aria2_size(m.group(1)))
+                                tot_b = int(_eng._parse_aria2_size(m.group(2)))
+                                _aria_saw_prog[0] = True
+                                progress_cb(done_b, tot_b)
+                            except Exception:
+                                pass
+            finally:
+                _aria_stop.set()
             proc.wait()
             if task_id and state.is_cancelled(task_id):
                 raise state.CancelledError("cancelled by user")

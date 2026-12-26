@@ -355,7 +355,16 @@ def cb_drive_send(client, cq):
             # use the RETURNED path: Google-native docs (Sheets etc.) get an
             # extension appended during export — os.path.getsize(dest) on the
             # original name raised FileNotFoundError for exactly those files.
-            dest = drive.download_file_content(item_id, dest, task_id=task_id, account=_acct(chat_id))
+            _fsize = int(f.get("size") or 0)
+            _dcb = ui.make_progress_cb(
+                client, chat_id, status.id, task_id,
+                "⬇️", "Downloading from Drive", filename=os.path.basename(dest),
+                total_hint=_fsize,
+            )
+            _dcb(0, _fsize)
+            dest = drive.download_file_content(item_id, dest, task_id=task_id,
+                                               mime_type=f.get("mimeType"), progress_cb=_dcb,
+                                               account=_acct(chat_id))
             size = os.path.getsize(dest)
             throttled_edit(client, chat_id, status.id,
                            f"☁️ Uploading… (<code>{fmtsz(size)}</code>)",
@@ -598,7 +607,16 @@ def cb_quick_send(client, cq):
         os.makedirs(task_dir, exist_ok=True)
         try:
             dest = os.path.join(task_dir, _safe_drive_name(f.get("name")) or f"{task_id}.bin")
-            dest = drive.download_file_content(file_id, dest, task_id=task_id, account=_acct(chat_id))
+            _fsize = int(f.get("size") or 0)
+            _dcb = ui.make_progress_cb(
+                client, chat_id, status.id, task_id,
+                "⬇️", "Downloading from Drive", filename=os.path.basename(dest),
+                total_hint=_fsize,
+            )
+            _dcb(0, _fsize)
+            dest = drive.download_file_content(file_id, dest, task_id=task_id,
+                                               mime_type=f.get("mimeType"), progress_cb=_dcb,
+                                               account=_acct(chat_id))
             throttled_edit(client, chat_id, status.id,
                            f"☁️ Uploading… (<code>{fmtsz(os.path.getsize(dest))}</code>)",
                            markup=cancel_kb(task_id), force=True)
