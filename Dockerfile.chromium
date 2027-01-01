@@ -1,0 +1,42 @@
+FROM lscr.io/linuxserver/chromium:latest
+
+# System tools required by AzBot (same stack as your existing Dockerfile)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 python3-pip python3-dev gcc \
+        ffmpeg aria2 p7zip-full zip wget curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# deno — JS runtime needed by yt-dlp for YouTube challenges
+RUN DENO_INSTALL=/usr/local sh -c "$(curl -fsSL https://deno.land/install.sh)" \
+    && deno --version
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip3 install --break-system-packages --no-cache-dir -r requirements.txt \
+    && python3 -c "import pyrogram, tgcrypto, yt_dlp, gallery_dl, curl_cffi; print('deps OK')"
+
+COPY . .
+RUN chmod +x /app/scripts/chrome_drive_sync.py
+
+# 1) Boot-time init hook (runs BEFORE Chromium starts): restore profile from Drive
+RUN mkdir -p /custom-cont-init.d /custom-services.d && \
+    printf '#!/usr/bin/with-contenv bash\npython3 /app/scripts/chrome_drive_sync.py pull || true\n' \
+    > /custom-cont-init.d/90-restore-chrome.sh && \
+    chmod +x /custom-cont-init.d/90-restore-chrome.sh
+
+# 2) Background service: AzBot
+RUN printf '#!/usr/bin/with-contenv bash\ncd /app\nexec python3 bot.py\n' \
+    > /custom-services.d/azbot && \
+    chmod +x /custom-services.d/azbot
+
+# 3) Background service: periodic Chromium profile backup to Drive (every 5 min + on shutdown)
+RUN printf '#!/usr/bin/with-contenv bash\nexec python3 /app/scripts/chrome_drive_sync.py loop\n' \
+    > /custom-services.d/chrome-sync && \
+    chmod +x /custom-services.d/chrome-sync
+
+ENV MALLOC_ARENA_MAX=2
+ENV PYTHONOPTIMIZE=1
+# Ensures Chromium uses a consistent key so cookies/logins decrypt on new servers
+ENV CHROME_CLI="--password-store=basic"
+
+# Do NOT set CMD or ENTRYPOINT — linuxserver/chromium owns /init
