@@ -30,7 +30,7 @@ import time
 
 import requests
 
-from . import config, state, log, ig_token
+from . import config, state, log, ig_token, ui
 from .core import app
 from .utils import esc, fmtsz, new_task_id, throttled_edit, cancel_kb, trim_url_tail
 
@@ -306,6 +306,7 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     disp = None
+    t_start = time.time()
     cookie = state.resolve_cookie_path(chat_id, url="https://www.instagram.com/")
     try:
         # Shared-media attachments (in-app share button) arrive as signed
@@ -370,14 +371,16 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
                 os.path.getsize(os.path.join(r, f)) > 0 and not f.endswith((".part", ".aria2"))
                 for r, _, fs in os.walk(task_dir) for f in fs
             )
+            if not has_files and not tail and not state.is_cancelled(task_id):
+                from .handlers_subproc import _gdl_verbose_diag
+                tail.extend(_gdl_verbose_diag(args, env=gdl_subprocess_env("ig")))
             if not has_files and not state.is_cancelled(task_id) and kind in ("post", "reel"):
-                lt = " ".join(tail).lower()
-                if any(k in lt for k in ("403", "cloudflare", "challenge", "ddos", "429", "httperror")):
-                    try:
-                        from . import engine as _engine
-                        _engine.download(url, chat_id, msg_id, task_id, client, task_dir, impersonate="chrome")
-                    except Exception as _fe:
-                        tail.append(f"yt-dlp fallback failed: {_fe}")
+                try:
+                    from . import engine as _engine
+                    _engine.download(url, chat_id, msg_id, task_id, client, task_dir, impersonate="chrome")
+                except Exception as _fe:
+                    logger.warning(f"[{task_id}] ig_dm yt-dlp fallback failed: {_fe}")
+                    tail.append(f"yt-dlp fallback: {str(_fe)[:200]}")
 
         if state.is_cancelled(task_id):
             disp.stop()
@@ -398,16 +401,23 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
                 why = "that link no longer exists, or the account is private"
             elif "429" in log_tail or "rate" in log_tail:
                 why = "Instagram rate-limited this server — try again later"
+            raw_tail = "\n".join(t for t in tail if t.strip())[-600:]
+            logger.warning(f"[{task_id}] ig_dm {kind} failed ({why}): {raw_tail[:400]}")
+            extra_pre = f"\n<pre>{esc(raw_tail)}</pre>" if raw_tail else ""
             return throttled_edit(client, chat_id, msg_id,
-                                  f"❌ {LABEL.get(kind, '📷')} failed: {esc(why)}", force=True)
+                                  f"❌ {LABEL.get(kind, '📷')} failed: {esc(why)}{extra_pre}", force=True)
 
-        total = getattr(disp, "bytes_sent", 0)
-        lines = [f"✅ <b>{LABEL.get(kind, '📷')} delivered</b>",
-                 f"📥 <code>{sent}</code> file(s)"
-                 + (f" • 📦 {fmtsz(total)}" if total else "")]
-        if errors:
-            lines.append(f"⚠️ <code>{len(errors)}</code> failed to send")
-        throttled_edit(client, chat_id, msg_id, "\n".join(lines), force=True)
+        snap = disp.stats_snapshot()
+        summary = ui.batch_card(
+            "✅", f"{LABEL.get(kind, '📷')} Delivered",
+            downloaded=snap["downloaded"],
+            uploaded=sent,
+            failed=len(errors),
+            bytes_done=snap["bytes_sent"],
+            media_counts=snap["seen_counts"],
+            elapsed_s=max(1, int(time.time() - t_start)),
+        )
+        throttled_edit(client, chat_id, msg_id, summary, force=True)
     except Exception as e:
         logger.exception(f"[{task_id}] ig_dm job failed")
         throttled_edit(client, chat_id, msg_id, f"❌ <code>{esc(str(e)[:300])}</code>", force=True)

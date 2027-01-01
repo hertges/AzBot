@@ -2,8 +2,8 @@ import os, re, time, threading, subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pyrogram.errors import FloodWait
 
-from . import state, uploader, drive, log
-from .utils import throttled_edit, fix_unknown_ext, cancel_kb, fmtsz, esc
+from . import state, uploader, drive, log, ui
+from .utils import throttled_edit, fix_unknown_ext, cancel_kb, fmtsz, fmt_time, esc
 
 logger = log.get(__name__)
 
@@ -70,6 +70,11 @@ class LiveDispatcher:
         self.seen = set()
         self.sent = 0
         self.bytes_sent = 0
+        self.bytes_seen = 0
+        self.seen_counts = ui.empty_media_counts()
+        self.sent_counts = ui.empty_media_counts()
+        self.start_time = time.time()
+        self.last_file = ""
         self.errors = []
         self._stats_lock = threading.Lock()
         self.quality = None   # last video's "WxH • tier • duration" line, shown in the summary
@@ -173,9 +178,55 @@ class LiveDispatcher:
                     # downloaded" despite the file sitting right there.
                     if st.st_size > 0 and (force or now - st.st_mtime > 2):
                         self.seen.add(fp)
-                        self.submit(fp)
+                        self._record_seen(fp, st.st_size)
+                        self.submit(fp, _already_recorded=True)
 
-    def submit(self, fpath):
+    def _record_seen(self, fpath, size=None):
+        if size is None:
+            try:
+                size = os.path.getsize(fpath)
+            except OSError:
+                size = 0
+        bucket = ui.media_bucket(fpath)
+        with self._stats_lock:
+            self.seen_counts[bucket] += 1
+            self.bytes_seen += int(size or 0)
+            self.last_file = os.path.basename(fpath)
+
+    def stats_snapshot(self):
+        """Thread-safe snapshot of live download/upload counts & media breakdown."""
+        with self._stats_lock:
+            seen_c = dict(self.seen_counts)
+            sent_c = dict(self.sent_counts)
+            dl = sum(seen_c.values())
+            up = self.sent
+            err_n = len(self.errors)
+            b_seen = self.bytes_seen
+            b_sent = self.bytes_sent
+            last_f = self.last_file
+        with self._album_lock:
+            buf_n = len(self._album)
+        return {
+            "downloaded": dl,
+            "uploaded": up,
+            "queued": max(0, dl - up - err_n),
+            "failed": err_n,
+            "bytes_seen": b_seen,
+            "bytes_sent": b_sent,
+            "seen_counts": seen_c,
+            "sent_counts": sent_c,
+            "buffered_album": buf_n,
+            "last_file": last_f,
+            "elapsed": max(0.0, time.time() - self.start_time),
+            "total_files": self.total_files,
+            "total_bytes": self.total_bytes,
+        }
+
+    def submit(self, fpath, _already_recorded=False):
+        if not _already_recorded:
+            with self._scan_lock:
+                self.seen.add(fpath)
+            self._record_seen(fpath)
         self._futures.append(self._executor.submit(self._upload_one, fpath))
 
     def header_text(self):
@@ -192,23 +243,41 @@ class LiveDispatcher:
         return line
 
     def _render(self, speed=""):
-        """ONE coherent view of the overlap: folder position + upload line +
-        download line. Both progress feeders (upload callbacks AND the Drive
-        download callback) render through here — so the message never
-        flickers between separate "downloading" and "uploading" texts."""
-        lines = []
-        hdr = self.header_text()
-        if hdr:
-            lines.append(hdr)
+        """ONE coherent structured view of live multi-file progress:
+        totals, media breakdown, volume, active upload & download lines."""
+        snap = self.stats_snapshot()
+        title = f"📂 {esc(self.title)}" if self.title else "☁️ Transferring Files"
+        rows = []
+        if self.total_files:
+            rows.append(("📊 <b>Progress</b>", f"{ui.meter(snap['uploaded'], self.total_files, 10)} (<code>{snap['uploaded']}/{self.total_files}</code>)"))
+        cnt_bits = []
+        if snap["downloaded"]:
+            cnt_bits.append(f"📥 <code>{snap['downloaded']}</code> dl")
+        if snap["uploaded"]:
+            cnt_bits.append(f"☁️ <code>{snap['uploaded']}</code> sent")
+        if snap["queued"] > 0:
+            cnt_bits.append(f"⏳ <code>{snap['queued']}</code> queued")
+        if snap["failed"] > 0:
+            cnt_bits.append(f"⚠️ <code>{snap['failed']}</code> failed")
+        if cnt_bits:
+            rows.append(("📈 <b>Items</b>", " • ".join(cnt_bits)))
+        m_line = ui.format_media_counts(snap["seen_counts"])
+        if m_line:
+            rows.append(("🗂 <b>Media</b>", m_line))
+        if snap["bytes_sent"] or self.total_bytes:
+            vol = (f"<code>{fmtsz(snap['bytes_sent'])}</code> / <code>{fmtsz(self.total_bytes)}</code>"
+                   if self.total_bytes else f"<code>{fmtsz(snap['bytes_sent'])}</code>")
+            rows.append(("📦 <b>Volume</b>", vol))
         if self._up_state:
             name, done, total = self._up_state
-            bar = f"{fmtsz(done)} / {fmtsz(total)}" if total else fmtsz(done)
-            lines.append(f"⬆️ <code>{esc(name)}</code> — {bar}" + (f" ⚡ {speed}" if speed else ""))
+            bar_s = f"<code>{fmtsz(done)}</code> / <code>{fmtsz(total)}</code>" if total else f"<code>{fmtsz(done)}</code>"
+            rows.append(("⬆️ <b>Upload</b>", f"<code>{esc(str(name)[:48])}</code> — {bar_s}" + (f" ⚡ {speed}" if speed else "")))
         if self._dl_state:
             name, done, total = self._dl_state
-            bar = f"{fmtsz(done)} / {fmtsz(total)}" if total else fmtsz(done)
-            lines.append(f"⬇️ <code>{esc(name)}</code> — {bar}")
-        return "\n".join(lines) or "☁️ Working…"
+            bar_s = f"<code>{fmtsz(done)}</code> / <code>{fmtsz(total)}</code>" if total else f"<code>{fmtsz(done)}</code>"
+            rows.append(("⬇️ <b>Download</b>", f"<code>{esc(str(name)[:48])}</code> — {bar_s}"))
+        rows.append(("⏱ <b>Elapsed</b>", f"<code>{fmt_time(int(snap['elapsed']))}</code>"))
+        return ui.card(title, rows, quote_rows=True)
 
     def _set_upload(self, name, done, total, speed=""):
         """Stores upload progress AND returns the rendered text (the upload
@@ -373,9 +442,11 @@ class LiveDispatcher:
                     # album only actually FLUSHES at finalize(): the old
                     # counting-at-flush showed "0/2 sent • 0 B" for the
                     # whole job even though everything was about to go out.
+                    _bkt = ui.media_bucket(fpath)
                     with self._stats_lock:
                         self.sent += 1
                         self.bytes_sent += fsize
+                        self.sent_counts[_bkt] += 1
                     if batch:
                         self._send_album(batch)
                     else:
@@ -432,9 +503,11 @@ class LiveDispatcher:
                                          rename=self.rename, folder=self.folder,
                                          chat_id=self.chat_id, progress_cb=_dprog)
                 logger.info(f"uploaded to Drive: {fpath} -> {link}")
+            _bkt = ui.media_bucket(fpath)
             with self._stats_lock:
                 self.sent += 1
                 self.bytes_sent += fsize
+                self.sent_counts[_bkt] += 1
             if self.on_sent:
                 try:
                     self.on_sent(fpath, fsize)
@@ -527,12 +600,14 @@ class LiveDispatcher:
                                         caption=cap)
             self._album_sent([(p, fs)])
         except Exception as e:
+            _bkt = ui.media_bucket(p)
             with self._stats_lock:
                 self.errors.append(f"{os.path.basename(p)}: {e}")
                 # Un-count: entries are tallied at buffer time, so a failure
                 # must give its count back or summaries over-report.
-                self.sent -= 1
-                self.bytes_sent -= fs
+                self.sent = max(0, self.sent - 1)
+                self.bytes_sent = max(0, self.bytes_sent - fs)
+                self.sent_counts[_bkt] = max(0, self.sent_counts[_bkt] - 1)
         finally:
             try:
                 os.remove(p)

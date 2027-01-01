@@ -161,6 +161,41 @@ def solve_via_flaresolverr(url, proxy=None, timeout_ms=45000):
     return None, None
 
 
+def solve_to_cookie_file(url, base_cookie_file=None, scope="gdl"):
+    """Solve WAF via FlareSolverr and write merged Netscape cookie temp file.
+    Returns (temp_cookie_path_or_None, user_agent_str). Caller must remove path."""
+    scookies, solver_ua = solve_via_flaresolverr(url, proxy=get_proxy(scope))
+    if not scookies:
+        return None, solver_ua or ""
+    import tempfile as _tf
+    ck_lines = ["# Netscape HTTP Cookie File"]
+    if base_cookie_file and os.path.isfile(base_cookie_file):
+        try:
+            with open(base_cookie_file, encoding="utf-8", errors="replace") as _cf:
+                ck_lines += [ln.rstrip() for ln in _cf if ln.strip() and not ln.startswith("# Netscape")]
+        except OSError:
+            pass
+    for sc in scookies:
+        dom = str(sc.get("domain") or "")
+        if not dom or not sc.get("name"):
+            continue
+        inc = "TRUE" if dom.startswith(".") else "FALSE"
+        sec = "TRUE" if sc.get("secure") else "FALSE"
+        try:
+            exp = int(float(sc.get("expiry") or 0))
+        except (TypeError, ValueError):
+            exp = 0
+        ck_lines.append(f"{dom}\t{inc}\t{sc.get('path', '/')}\t{sec}\t{exp}\t{sc['name']}\t{sc.get('value', '')}")
+    tf = _tf.NamedTemporaryFile(mode="w", prefix="azfs_", suffix=".txt", delete=False, encoding="utf-8")
+    tf.write("\n".join(ck_lines) + "\n")
+    tf.close()
+    try:
+        os.chmod(tf.name, 0o600)
+    except OSError:
+        pass
+    return tf.name, solver_ua or ""
+
+
 def _probe_url(url, proxy=None):
     """Probe `url` using curl_cffi (Chrome impersonation) or requests fallback."""
     t0 = time.time()

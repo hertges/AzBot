@@ -14,7 +14,7 @@ import os, shutil, subprocess, time, zipfile
 from pyrogram import filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from . import config, state, log, uploader, drive
+from . import config, state, log, uploader, drive, ui
 from .state import CancelledError, set_unzip_multi, get_unzip_multi, \
     add_unzip_multi_part, add_unzip_multi_url, pop_unzip_multi
 from .state import set_zip_multi, get_zip_multi, add_zip_multi_item, pop_zip_multi
@@ -789,22 +789,43 @@ def _finish_unzip(client, chat_id, msg_id, task_id, src_path, task_dir, reply_to
             _extract_multipart(src_path, out_dir, report=_report, cancelled=_cancelled)
         else:
             _extract(src_path, out_dir)
+        t_uz = time.time()
         files = [os.path.join(r, f) for r, _, fs in os.walk(out_dir) for f in fs
                  if os.path.getsize(os.path.join(r, f)) > 0]
         if not files:
             return throttled_edit(client, chat_id, msg_id, "❌ Archive was empty.", force=True)
-
+        uz_stats = ui.count_files_by_type(files)
         sent, failed, drive_links, drive_ids = 0, [], [], []
         if dest == "drive":
-            throttled_edit(client, chat_id, msg_id,
-                           f"☁️ Mirroring {len(files)} file(s) to Drive…", force=True)
+            throttled_edit(
+                client, chat_id, msg_id,
+                ui.batch_card(
+                    "📦", "Unpacked Archive",
+                    stage=f"☁️ Mirroring {len(files)} file(s) to Drive…",
+                    total_expected=len(files),
+                    bytes_done=uz_stats["bytes"],
+                    media_counts=uz_stats,
+                    dest_label=config.DEST_LABEL["drive"],
+                ),
+                markup=cancel_kb(task_id), force=True,
+            )
             for idx, fp in enumerate(files, 1):
                 if state.is_cancelled(task_id):
                     break
-                throttled_edit(client, chat_id, msg_id,
-                               f"☁️ Uploading {idx}/{len(files)} to Drive…\n"
-                               f"<code>{esc(os.path.basename(fp))}</code>",
-                               markup=cancel_kb(task_id), force=True)
+                throttled_edit(
+                    client, chat_id, msg_id,
+                    ui.batch_card(
+                        "☁️", "Mirroring Extracted Files",
+                        stage=f"Uploading file {idx}/{len(files)}…",
+                        uploaded=sent, failed=len(failed),
+                        total_expected=len(files),
+                        bytes_done=uz_stats["bytes"],
+                        media_counts=uz_stats,
+                        current_file=os.path.basename(fp),
+                        elapsed_s=time.time() - t_uz,
+                    ),
+                    markup=cancel_kb(task_id), force=(idx == 1),
+                )
                 try:
                     info = drive.upload_file_full(fp, task_id=task_id, folder=folder,
                                                   chat_id=chat_id)
@@ -825,9 +846,13 @@ def _finish_unzip(client, chat_id, msg_id, task_id, src_path, task_dir, reply_to
                         os.remove(fp)
                     except OSError:
                         pass
-            summary = f"✅ Unpacked — {sent}/{len(files)} file(s) → ☁️ Drive"
-            if folder:
-                summary += f" 📁<code>{esc(folder)}</code>"
+            summary = ui.batch_card(
+                "✅", "Unpack Complete",
+                downloaded=len(files), uploaded=sent, failed=len(failed),
+                bytes_done=uz_stats["bytes"], media_counts=uz_stats,
+                dest_label="☁️ Drive" + (f" / 📁 <code>{esc(folder)}</code>" if folder else ""),
+                elapsed_s=max(1, int(time.time() - t_uz)),
+            )
             if failed:
                 summary += f"\n⚠️ {len(failed)} failed"
                 for fline in failed[:3]:
@@ -853,25 +878,43 @@ def _finish_unzip(client, chat_id, msg_id, task_id, src_path, task_dir, reply_to
             autoclean_if_enabled(client, chat_id, msg_id, reply_to, "drive")
             return
 
-        throttled_edit(client, chat_id, msg_id,
-                       f"📤 Sending {len(files)} file(s)…", force=True)
-        for fp in files:
+        throttled_edit(
+            client, chat_id, msg_id,
+            ui.batch_card(
+                "📦", "Unpacked Archive",
+                stage=f"📤 Sending {len(files)} file(s) to Telegram…",
+                total_expected=len(files),
+                bytes_done=uz_stats["bytes"],
+                media_counts=uz_stats,
+            ),
+            markup=cancel_kb(task_id), force=True,
+        )
+        for idx, fp in enumerate(files, 1):
             if state.is_cancelled(task_id):
                 break
+            _hdr = (
+                f"📦 <b>Unpack</b> — <code>{idx}/{len(files)}</code> • "
+                f"<code>{esc(os.path.basename(fp)[:45])}</code>"
+            )
             try:
                 uploader.upload_to_telegram(client, chat_id, fp, msg_id,
-                                            reply_to=file_anchor, task_id=task_id)
+                                            reply_to=file_anchor, task_id=task_id,
+                                            progress_label=_hdr)
                 sent += 1
             except Exception as e:
-                # One flaky file must not abort the rest (mirrors the
-                # Drive branch above, which collects failed[] the same way).
                 failed.append(f"{os.path.basename(fp)}: {e}")
             finally:
                 try:
                     os.remove(fp)
                 except OSError:
                     pass
-        summary = f"✅ Unpacked — {sent}/{len(files)} file(s)"
+        summary = ui.batch_card(
+            "✅", "Unpack Complete",
+            downloaded=len(files), uploaded=sent, failed=len(failed),
+            bytes_done=uz_stats["bytes"], media_counts=uz_stats,
+            dest_label="📱 Telegram",
+            elapsed_s=max(1, int(time.time() - t_uz)),
+        )
         if failed:
             summary += f"\n⚠️ {len(failed)} failed"
             for fline in failed[:3]:
@@ -1388,6 +1431,7 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     work = os.path.join(task_dir, "files")
     os.makedirs(work, exist_ok=True)
+    t_zip_start = time.time()
     try:
         got, failed = [], []
         total_src = len(sources)
@@ -1449,20 +1493,34 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
             stamp = time.strftime("%Y%m%d-%H%M%S")
             base = folder or "bundle"
             zip_name = f"{base}-{stamp}.zip"
+        z_stats = ui.count_files_by_type(got)
         zpath = os.path.join(task_dir, zip_name)
-        throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
+        _m_z = ui.format_media_counts(z_stats)
+        throttled_edit(
+            client, chat_id, msg_id,
+            f"📦 <b>Zipping {len(got)} file(s)</b> (<code>{fmtsz(z_stats['bytes'])}</code>)…"
+            + (f"\n🗂 {_m_z}" if _m_z else ""),
+            force=True,
+        )
         zip_dir(work, zpath)
 
         size = os.path.getsize(zpath)
         throttled_edit(client, chat_id, msg_id,
-                       f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", force=True)
+                       f"☁️ Uploading <code>{esc(zip_name)}</code> (<code>{fmtsz(size)}</code>)…", force=True)
         if dest == "drive":
             info = drive.upload_file_full(zpath, task_id=task_id, rename=rename,
                                           folder=folder, chat_id=chat_id)
-            summary = f"✅ Zipped <code>{len(got)}</code> file(s) → ☁️ Drive"
+            summary = ui.batch_card(
+                "✅", f"Zipped: {esc(zip_name)}",
+                downloaded=len(got), failed=len(failed),
+                bytes_done=size, media_counts=z_stats,
+                dest_label="☁️ Drive" + (f" / 📁 <code>{esc(folder)}</code>" if folder else ""),
+                elapsed_s=max(1, int(time.time() - t_zip_start)),
+                extra_rows=[("📐 <b>Raw → Zip</b>", f"<code>{fmtsz(z_stats['bytes'])}</code> → <code>{fmtsz(size)}</code>")],
+            )
             kb = None
             if info:
-                summary += f"\n{info['link']}"
+                summary += f"\n\n{info['link']}"
                 kb = mk_kb(info, [[
                     InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{info['id']}"),
                     InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{info['id']}"),
@@ -1472,7 +1530,14 @@ def run_zip_job(client, chat_id, msg_id, sources, task_id, reply_to, dest, renam
             uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
                                         reply_to=file_anchor,
                                         task_id=task_id, split_bytes=split_bytes)
-            summary = (f"✅ Zipped <code>{len(got)}</code> file(s) — <code>{fmtsz(size)}</code>")
+            summary = ui.batch_card(
+                "✅", f"Zipped: {esc(zip_name)}",
+                downloaded=len(got), failed=len(failed),
+                bytes_done=size, media_counts=z_stats,
+                dest_label="📱 Telegram",
+                elapsed_s=max(1, int(time.time() - t_zip_start)),
+                extra_rows=[("📐 <b>Raw → Zip</b>", f"<code>{fmtsz(z_stats['bytes'])}</code> → <code>{fmtsz(size)}</code>")],
+            )
             if failed:
                 summary += (f"\n⚠️ {len(failed)} source(s) failed:"
                             f"\n<code>{esc(chr(10).join(failed[:5]))}</code>")

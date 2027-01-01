@@ -3,7 +3,7 @@ import collections, json, os, re, shutil, subprocess, time, threading
 from pyrogram import filters, enums
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
-from . import config, state, drive, log
+from . import config, state, drive, log, ui
 from .core import app
 from .utils import new_task_id, throttled_edit, autoclean_if_enabled, guarded, safe_edit, safe_answer, esc, fmt_time, topic_root_id
 from .dispatcher import LiveDispatcher
@@ -388,53 +388,68 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
     cur = [None]        # archive_type currently being fetched
     live_disp = [None]  # its dispatcher (live ↓/☁ counts read straight off it)
 
+    cur_skipped = [0]
+
     def _live_text(current_type=None, extra=""):
-        """ONE live view for the whole run, exactly the format requested:
-        the per-type block IS the progress — every line updates in place
-        (↓ = downloaded, ⏭ = skipped, ☁ = uploaded, ⏳ = pending, live
-        counts during the current type). Totals row underneath. No per-file
-        progress bars. ↓/☁ counts come from the dispatcher itself (files it
-        picked up off disk / files it finished sending) — not from parsing
-        gallery-dl stdout, whose format was the source of the old "0 new
-        files but 79 uploaded" contradiction."""
-        lines = [f"📷 <b>@{esc(username)}</b> archive"]
-        if current_type and extra:
-            lines.append(extra)
-        lines.append("")
+        """Rich structured live view for the whole IG archive run:
+        per-type status + live photo/video/audio breakdown + volume + speed + elapsed."""
+        from .utils import fmtsz
+        ld = live_disp[0] if current_type else None
+        snap = ld.stats_snapshot() if ld else None
+        done_rows = []
         for t in types:
             st = per_type.get(t)
             ic = icon.get(t, "📷")
             if t == current_type:
-                ld = live_disp[0]
-                if ld:
-                    with ld._scan_lock:
-                        _seen_n = len(ld.seen)
-                    with ld._stats_lock:
-                        _sent_n = ld.sent
-                else:
-                    _seen_n, _sent_n = 0, 0
-                lines.append(f"{ic} <b>{t.title()}</b>: <code>{_seen_n}</code> ↓ • "
-                             f"<code>{_sent_n}</code> ☁️")
+                _dl = snap["downloaded"] if snap else 0
+                _up = snap["uploaded"] if snap else 0
+                _sk = cur_skipped[0]
+                _sk_s = f" • <code>{_sk}</code> ⏭️" if _sk else ""
+                done_rows.append((f"{ic} <b>{t.title()}</b>", f"<code>{_dl}</code> ↓ • <code>{_up}</code> ☁️{_sk_s} <i>(active)</i>"))
             elif st:
                 if st.get("note") and not st["uploaded"]:
-                    lines.append(f"{ic} {t.title()}: {esc(st['note'])}")
+                    done_rows.append((f"{ic} {t.title()}", esc(st["note"])))
                 else:
-                    lines.append(f"{ic} {t.title()}: <code>{st['downloaded']}</code> ↓ • "
-                                 f"<code>{st.get('skipped', 0)}</code> ⏭️ • <code>{st['uploaded']}</code> ☁️")
+                    _sk = st.get("skipped", 0)
+                    _sk_s = f" • <code>{_sk}</code> ⏭️" if _sk else ""
+                    done_rows.append((f"{ic} {t.title()}", f"<code>{st['downloaded']}</code> ↓ • <code>{st['uploaded']}</code> ☁️{_sk_s}"))
             else:
-                lines.append(f"{ic} {t.title()}: ⏳")
-        if current_type and live_disp[0]:
-            with live_disp[0]._scan_lock:
-                cur_d = len(live_disp[0].seen)
-            with live_disp[0]._stats_lock:
-                cur_u = live_disp[0].sent
-        else:
-            cur_d, cur_u = 0, 0
-        lines.append("")
-        lines.append(f"Σ <code>{sum(s['downloaded'] for s in per_type.values()) + cur_d}</code> ↓ • "
-                     f"☁️ <code>{sum(s['uploaded'] for s in per_type.values()) + cur_u}</code> • "
-                     f"⏭️ <code>{sum(s.get('skipped', 0) for s in per_type.values())}</code>")
-        return "\n".join(lines)
+                done_rows.append((f"{ic} {t.title()}", "⏳ <i>waiting</i>"))
+
+        tot_dl = sum(s["downloaded"] for s in per_type.values()) + (snap["downloaded"] if snap else 0)
+        tot_up = sum(s["uploaded"] for s in per_type.values()) + (snap["uploaded"] if snap else 0)
+        tot_sk = sum(s.get("skipped", 0) for s in per_type.values()) + (cur_skipped[0] if current_type else 0)
+        tot_fail = len(total_errors) + (snap["failed"] if snap else 0)
+        tot_bytes = sum(s.get("bytes", 0) for s in per_type.values()) + (snap["bytes_sent"] if snap else 0)
+        queued = max(0, tot_dl - tot_up - tot_fail)
+        all_media = ui.merge_media_counts(
+            *(s.get("media") for s in per_type.values()),
+            snap["seen_counts"] if snap else None,
+        )
+        elapsed_s = max(0.0, time.time() - t_start)
+        stage_txt = extra or (f"⬇️ Fetching <b>{current_type.title()}</b> &amp; streaming…" if current_type else "⚙️ Working…")
+        sum_rows = [("⚙️ <b>Stage</b>", stage_txt)]
+        cnt_bits = [f"📥 <code>{tot_dl}</code> dl", f"☁️ <code>{tot_up}</code> sent"]
+        if queued:
+            cnt_bits.append(f"⏳ <code>{queued}</code> queued")
+        if tot_sk:
+            cnt_bits.append(f"⏭️ <code>{tot_sk}</code> skipped")
+        if tot_fail:
+            cnt_bits.append(f"⚠️ <code>{tot_fail}</code> failed")
+        sum_rows.append(("📈 <b>Totals</b>", " • ".join(cnt_bits)))
+        m_line = ui.format_media_counts(all_media)
+        if m_line:
+            sum_rows.append(("🗂 <b>Media</b>", m_line))
+        if tot_bytes:
+            spd_s = f" • ⚡ <code>{fmtsz(tot_bytes / elapsed_s)}/s</code>" if elapsed_s >= 2 else ""
+            sum_rows.append(("📦 <b>Volume</b>", f"<code>{fmtsz(tot_bytes)}</code>{spd_s}"))
+        if snap and snap.get("last_file"):
+            sum_rows.append(("📄 <b>Latest</b>", f"<code>{esc(snap['last_file'][:56])}</code>"))
+        sum_rows.append(("⏱ <b>Elapsed</b>", f"<code>{fmt_time(int(elapsed_s))}</code> → {config.DEST_LABEL[dest]}"))
+        return (
+            ui.card(f"📷 @{esc(username)} Archive", sum_rows, quote_rows=True)
+            + "\n\n<b>Sections</b>\n" + ui.kv_tree(done_rows)
+        )
 
     def _edit_live(current_type=None, extra="", force=False):
         throttled_edit(client, chat_id, msg_id, _live_text(current_type, extra),
@@ -492,9 +507,10 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
 
             logger.info(f"[{task_id}] /ig {archive_type} for @{username} starting (dest={dest})")
             cur[0] = archive_type
+            cur_skipped[0] = 0
             live_disp[0] = disp
             per_type[archive_type] = {"downloaded": 0, "uploaded": 0, "bytes": 0,
-                                      "errors": [], "skipped": 0}
+                                      "errors": [], "skipped": 0, "media": ui.empty_media_counts()}
             _edit_live(archive_type, force=True)
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      universal_newlines=True, bufsize=1, start_new_session=True,
@@ -536,6 +552,9 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                     ln = line.rstrip()
                     if ln.startswith("# "):
                         skipped += 1
+                        cur_skipped[0] = skipped
+                        if skipped % 20 == 0:
+                            _edit_live(archive_type)
                     full_log.append(ln)
                     with disp._scan_lock:
                         seen_now = len(disp.seen)
@@ -572,25 +591,33 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                 downloaded = len(disp.seen)
             note = None
             if sent == 0 and downloaded == 0:
-                tail = "\n".join(list(full_log)[-12:]).lower()
+                _lines_log = [ln for ln in list(full_log) if ln.strip()]
+                if not _lines_log and skipped == 0:
+                    from .handlers_subproc import _gdl_verbose_diag
+                    _lines_log = _gdl_verbose_diag(args, env=gdl_subprocess_env())
+                tail_raw = "\n".join(_lines_log[-12:])
+                tail = tail_raw.lower()
+                if proc.returncode != 0 or _lines_log:
+                    logger.warning(
+                        f"[{task_id}] /ig {archive_type} @{username} 0 files "
+                        f"(rc={proc.returncode}, skipped={skipped}): {tail_raw[:400]}"
+                    )
                 note = "nothing new"
-                # Order matters: Cloudflare/TLS blocks (403/challenge) are
-                # NOT a cookie problem — blaming the cookie sent users on a
-                # refresh loop while the real cause was IP/TLS reputation.
-                if "cloudflare" in tail or "challenge" in tail or "403" in tail:
-                    note = ("blocked by Cloudflare/403 — check the server IP "
-                            "(IG_PROXY residential proxy helps), curl-cffi, "
-                            "or the cookie's User-Agent match")
-                elif "login" in tail or "401" in tail or "checkpoint" in tail or "cookie" in tail:
+                if "cloudflare" in tail or "challenge" in tail or "403" in tail or "ddos" in tail:
+                    note = "blocked (403/WAF) — set proxy via /proxy set ig <url>"
+                elif any(k in tail for k in ("login", "401", "checkpoint", "cookie", "authrequired", "302")):
                     note = "login/checkpoint required — refresh cookie (/cookie)"
                 elif "429" in tail or "rate" in tail:
-                    note = "rate-limited by Instagram — wait and retry"
-                elif "error" in tail:
-                    note = "fetch failed — see bot log for gallery-dl output"
+                    note = "rate-limited by Instagram (429) — wait and retry"
+                elif proc.returncode != 0 or "error" in tail or "warning" in tail:
+                    _err_ln = next((l for l in reversed(_lines_log) if "error" in l.lower() or "warning" in l.lower()), _lines_log[-1] if _lines_log else f"exit {proc.returncode}")
+                    note = f"failed (rc={proc.returncode}): {_err_ln[:140]}"
             elif sent == 0 and downloaded > 0:
                 note = f"{downloaded} file(s) failed to send"
+            _snap_end = disp.stats_snapshot()
             per_type[archive_type] = {"downloaded": downloaded, "uploaded": sent,
-                                      "bytes": getattr(disp, "bytes_sent", 0),
+                                      "bytes": _snap_end["bytes_sent"],
+                                      "media": _snap_end["seen_counts"],
                                       "errors": errors, "skipped": skipped, "note": note}
             total_errors.extend(errors)
             cur[0] = None
@@ -629,30 +656,44 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
         else:
             header = f"✅ <b>@{esc(username)} archive complete!</b>"
 
-        lines = [header, ""]
-        if total_downloaded or total_uploaded or total_bytes:
-            from .utils import fmtsz
-            lines += [
-                f"📥 <code>{total_downloaded}</code> downloaded",
-                f"☁️ <code>{total_uploaded}</code> uploaded",
-            ]
-            if total_bytes:
-                lines.append(f"📦 <code>{fmtsz(total_bytes)}</code>")
-            lines.append(f"⏭️ <code>{total_skipped}</code> skipped")
+        from .utils import fmtsz
+        total_media = ui.merge_media_counts(*(st.get("media") for st in per_type.values()))
+        summary_rows = []
+        if total_downloaded or total_uploaded or total_skipped:
+            cnt_bits = [f"📥 <code>{total_downloaded}</code> dl", f"☁️ <code>{total_uploaded}</code> sent"]
+            if total_skipped:
+                cnt_bits.append(f"⏭️ <code>{total_skipped}</code> skipped")
             if total_errors:
-                lines.append(f"⚠️ <code>{len(total_errors)}</code> failed")
-            lines.append(f"⏱ {fmt_time(elapsed)}")
-            lines.append("")
+                cnt_bits.append(f"⚠️ <code>{len(total_errors)}</code> failed")
+            summary_rows.append(("📈 <b>Items</b>", " • ".join(cnt_bits)))
+        m_line = ui.format_media_counts(total_media)
+        if m_line:
+            summary_rows.append(("🗂 <b>Media</b>", m_line))
+        if total_bytes:
+            spd_s = f" • ⚡ <code>{fmtsz(total_bytes / max(elapsed, 1))}/s</code>" if elapsed >= 2 else ""
+            summary_rows.append(("📦 <b>Volume</b>", f"<code>{fmtsz(total_bytes)}</code>{spd_s}"))
+        summary_rows.append(("🎯 <b>Target</b>", config.DEST_LABEL[dest]))
+        summary_rows.append(("⏱ <b>Elapsed</b>", f"<code>{fmt_time(elapsed)}</code>"))
+
+        sec_rows = []
         for t in types:
             st = per_type.get(t)
             if not st:
                 continue
+            ic = icon.get(t, "📷")
             if st.get("note") and not st["uploaded"]:
-                lines.append(f"{icon.get(t,'📷')} {t.title()}: {esc(st['note'])}")
+                sec_rows.append((f"{ic} {t.title()}", esc(st["note"])))
             else:
-                lines.append(f"{icon.get(t,'📷')} {t.title()}: <code>{st['downloaded']}</code> ↓ • "
-                             f"<code>{st.get('skipped', 0)}</code> ⏭️ • <code>{st['uploaded']}</code> ☁️")
-        lines.append(f"→ {config.DEST_LABEL[dest]}")
+                _m_s = ui.format_media_counts(st.get("media"))
+                _extra = f" ({_m_s})" if _m_s else ""
+                sec_rows.append((
+                    f"{ic} {t.title()}",
+                    f"<code>{st['downloaded']}</code> ↓ • <code>{st.get('skipped', 0)}</code> ⏭️ • <code>{st['uploaded']}</code> ☁️{_extra}",
+                ))
+        summary_text = ui.card(header, summary_rows, quote_rows=True)
+        if sec_rows:
+            summary_text += "\n\n<b>Breakdown by Section</b>\n" + ui.kv_tree(sec_rows)
+        lines = [summary_text]
 
         try:
             client.send_message(chat_id, "\n".join(lines), reply_to_message_id=anchor or None)

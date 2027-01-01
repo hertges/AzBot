@@ -1596,9 +1596,14 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 if sent == 0 and not errors:
                     return throttled_edit(client, chat_id, msg_id,
                                           "❌ Nothing to upload — the folder may be empty.", force=True)
-                summary = f"✅ Done — {sent} file(s) → {config.DEST_LABEL[dest]}"
-                if errors:
-                    summary += f"\n⚠️ {len(errors)} failed."
+                _snap_gd = disp.stats_snapshot()
+                summary = ui.batch_card(
+                    "✅", f"Folder Complete: {esc(meta.get('name', 'folder'))}",
+                    downloaded=_snap_gd["downloaded"], uploaded=sent, failed=len(errors),
+                    bytes_done=_snap_gd["bytes_sent"], media_counts=_snap_gd["seen_counts"],
+                    dest_label=config.DEST_LABEL[dest],
+                    elapsed_s=max(1, int(_snap_gd["elapsed"])),
+                )
                 throttled_edit(client, chat_id, msg_id, summary, force=True)
                 autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
                 return
@@ -2114,10 +2119,14 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                     return throttled_edit(client, chat_id, msg_id,
                                           "❌ Playlist had no downloadable entries.", force=True)
                 sent, errors = d.finalize(timeout=7200)
-                summary = f"✅ Playlist done — {sent} item(s) → {config.DEST_LABEL[dest]}"
-                if errors:
-                    summary += f"\n⚠️ {len(errors)} failed"
-                summary += f"\n⏱ {fmt_time(int(time.time() - t_start))}"
+                _snap_pl = d.stats_snapshot()
+                summary = ui.batch_card(
+                    "✅", "Playlist Complete",
+                    downloaded=_snap_pl["downloaded"], uploaded=sent, failed=len(errors),
+                    bytes_done=_snap_pl["bytes_sent"], media_counts=_snap_pl["seen_counts"],
+                    dest_label=config.DEST_LABEL[dest],
+                    elapsed_s=max(1, int(time.time() - t_start)),
+                )
                 # final result as its own plain message (like the IG summary) —
                 # the status bubble stays behind as the progress record
                 try:
