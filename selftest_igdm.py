@@ -80,7 +80,7 @@ assert not ig_webhook._valid_signature(raw, bad_secret)
 
 # ── 4) linking: a code maps IGSID → chat, once, and expires ──────────────
 code = ig_dm.issue_code(4242)
-assert len(code) == 6 and code.isupper(), code
+assert len(code) == 6 and code == code.upper() and all(c in "0123456789ABCDEF" for c in code), code
 assert ig_dm.chat_for("IGSID1") is None
 assert ig_dm.link("IGSID1", "ZZZZZZ") is None            # unknown code
 assert ig_dm.chat_for("IGSID1") is None

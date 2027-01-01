@@ -1,4 +1,4 @@
-import os, re, shutil, subprocess, time, threading
+import collections, json, os, re, shutil, subprocess, time, threading
 
 from pyrogram import filters, enums
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -12,7 +12,7 @@ from .handlers_core import Authorized, cancel_kb
 logger = log.get(__name__)
 
 POST_RE = re.compile(
-    r"instagram\.com/(?:(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/|share/(?:p|reel|reels)/|stories/[A-Za-z0-9._]+/\d+)"
+    r"instagram\.com/(?:(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/|share/(?:(?:p|reel|reels)/)?[A-Za-z0-9_-]+|stories/[A-Za-z0-9._]+/\d+)"
 )
 PROFILE_RE = re.compile(
     r"instagram\.com/(?:stories/)?([A-Za-z0-9._]+)(?:/(?:posts|reels|stories|highlights|tagged))?/?(?:\?.*)?$"
@@ -58,37 +58,78 @@ GDL_TUNING_ARGS = [
     # old hardcoded Chrome/125 UA (a stale UA over a Python TLS stack is a
     # fingerprint mismatch Cloudflare/IG reject with 403 despite cookies).
     # NOTE the option name is `browser`, NOT `browser-impersonation`.
-    "-o", "extractor.browser=chrome",
-    "-o", "extractor.instagram.browser=chrome",
     # Never let gallery-dl write its (possibly stripped) jar back anywhere.
     "-o", "extractor.cookies-update=false",
     "-o", "extractor.instagram.sleep-request=2.5",
     "-o", "extractor.sleep-extractor=1.5",
     "-o", "extractor.instagram.videos=true",
 ]
-# Optional residential/ISP proxy for Instagram only (datacenter IPs are the
-# #1 Cloudflare/IG 403 cause): IG_PROXY=http://user:pass@host:port in .env.
-# Passed via child process environment (HTTPS_PROXY/HTTP_PROXY) so proxy
-# credentials never appear in /proc/<pid>/cmdline.
-_ig_proxy = os.environ.get("IG_PROXY", "").strip()
 
-def gdl_subprocess_env():
-    from . import net_helpers
-    return net_helpers.subprocess_proxy_env("https://www.instagram.com/", tool="gallery")
+def gdl_subprocess_env(scope="ig"):
+    """Child process env carrying HTTPS_PROXY/HTTP_PROXY from /proxy or IG_PROXY."""
+    try:
+        from . import proxy_mgr
+        return proxy_mgr.subprocess_env(scope)
+    except Exception:
+        _igp = os.environ.get("IG_PROXY", "").strip()
+        if not _igp:
+            return None
+        env = dict(os.environ)
+        env["HTTPS_PROXY"] = _igp
+        env["HTTP_PROXY"] = _igp
+        return env
+
+
+def build_gdl_args(task_dir, url, *, cookie_file=None, archive_db=None,
+                   extra_args=None, is_ig=False):
+    """Build gallery-dl CLI args respecting user's gallery-dl.conf (/gdlconf),
+    GALLERY_DL_OPTIONS env overrides, cookies, and per-site defaults without
+    letting default -o flags clobber user-configured browser/tls12/proxy keys."""
+    args = ["gallery-dl", "--dest", task_dir]
+    if archive_db:
+        args += ["--download-archive", archive_db]
+    user_cfg = {}
+    gdl_cfg = state.resolve_gdl_config()
+    if gdl_cfg:
+        args += ["--config", gdl_cfg]
+        try:
+            with open(gdl_cfg, encoding="utf-8-sig") as fh:
+                parsed = json.load(fh)
+                if isinstance(parsed, dict):
+                    user_cfg = parsed
+        except Exception:
+            pass
+    args += list(GDL_TUNING_ARGS)
+    # Apply Chrome browser emulation for Instagram ONLY if user did not set
+    # a custom browser/user-agent in gallery-dl.conf or GALLERY_DL_OPTIONS.
+    ext_cfg = user_cfg.get("extractor") if isinstance(user_cfg.get("extractor"), dict) else {}
+    ig_cfg = ext_cfg.get("instagram") if isinstance(ext_cfg.get("instagram"), dict) else {}
+    env_opts = config.GALLERY_DL_OPTIONS or {}
+    if is_ig and not any(k in ig_cfg for k in ("browser", "user-agent")) \
+            and not any(k in ext_cfg for k in ("browser", "user-agent")) \
+            and not any("browser" in k or "user-agent" in k for k in env_opts):
+        args += ["-o", "extractor.instagram.browser=chrome"]
+    for k, v in env_opts.items():
+        val_s = json.dumps(v) if isinstance(v, (bool, int, float, list, dict)) else str(v)
+        args += ["-o", f"{k}={val_s}"]
+    if cookie_file:
+        args += ["--cookies", cookie_file, "-o", "extractor.cookies-update=false"]
+    if extra_args:
+        args += list(extra_args)
+    args.append(url)
+    return args
 # Small pacing gap between archive types (posts → reels → stories → …) so a
 # multi-type run doesn't look like one continuous burst of requests to
 # Instagram — same spirit as the older bot's 1s gap between phases.
 GDL_INTER_TYPE_PAUSE_S = 1.0
 
 
-def dispatch_instagram(client, message, url, dest, extra_args=None, folder=None):
-    """Entry point used both by /ig and by the universal /m /l dispatcher."""
+def dispatch_instagram(client, message, url, dest, extra_args=None, folder=None, zip_output=False):
+    """Entry point used both by /ig and by the universal /m /l /zl /zm dispatcher."""
     if POST_RE.search(url):
-        # gallery-dl (not yt-dlp) here on purpose: yt-dlp only pulls video
-        # and errors out with "No video formats found!" on photo-only or
-        # carousel posts. gallery-dl handles photos/carousels/videos alike.
         from .handlers_subproc import queue_subprocess_job
         return queue_subprocess_job(client, message, "gallery", url, dest,
+                                    zip_output=zip_output,
                                     extra_args=extra_args, folder=folder)
 
     m = PROFILE_RE.search(url)
@@ -98,7 +139,9 @@ def dispatch_instagram(client, message, url, dest, extra_args=None, folder=None)
     if username.lower() in ("p", "reel", "reels", "tv", "stories", "explore", "share", "accounts"):
         return message.reply_text("❌ Couldn't parse that as a profile link.")
 
-    token = state.new_ig_picker_session(username, dest)
+    token = state.new_ig_picker_session(
+        username, dest, folder=folder, extra_args=extra_args, zip_output=zip_output
+    )
     message.reply_text(_ig_picker_text(username, dest), reply_markup=_ig_picker_kb(token))
 
 
@@ -170,7 +213,8 @@ def _send_index_manager(chat_id, edit_msg=None, reply_to=None):
     for u, t in entries:
         p = state.index_path(chat_id, u, t)
         try:
-            n = sum(1 for _ in open(p, encoding="utf-8", errors="replace"))
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                n = sum(1 for _ in fh)
             total_kb += os.path.getsize(p) // 1024
         except OSError:
             n = 0
@@ -179,7 +223,7 @@ def _send_index_manager(chat_id, edit_msg=None, reply_to=None):
         types = ", ".join(f"{ARCHIVE_LABEL.get(t, t)}: {n}" for t, n in by_user[u])
         lines.append(f"• <b>{esc(u)}</b> — {types}")
     text = ("🗂 <b>Instagram indexes</b>\n\n"
-            + ("\n".join(lines) if lines else "_No indexes yet — they're created on your first /ig archive._")
+            + ("\n".join(lines) if lines else "<i>No indexes yet — they're created on your first /ig archive.</i>")
             + f"\n\nTotal: {len(entries)} ledger(s), ~{total_kb} KB • shared across chats, mirrored to Drive")
 
     rows = []
@@ -199,13 +243,14 @@ def _send_index_manager(chat_id, edit_msg=None, reply_to=None):
 @app.on_callback_query(filters.regex(r"^igidx$"))
 @guarded
 def cb_igidx_open(client, cq):
-    cq.answer()
+    safe_answer(cq)
     _send_index_manager(cq.message.chat.id)
 
 
 @app.on_callback_query(filters.regex(r"^igidxuser:"))
 @guarded
 def cb_igidx_user(client, cq):
+    safe_answer(cq)
     username = cq.data.split(":", 1)[1]
     entries = [t for u, t in state.list_ig_indexes() if u == username]
     rows = [[InlineKeyboardButton(f"🗑 {ARCHIVE_LABEL.get(t, t)} ({t})",
@@ -213,9 +258,8 @@ def cb_igidx_user(client, cq):
             for t in sorted(entries)]
     rows.append([InlineKeyboardButton("🗑 ALL of this user", callback_data=f"igidxt:{username}:all")])
     rows.append([InlineKeyboardButton("⬅️ Back", callback_data="igidxback")])
-    safe_edit(cq, f"🗑 Delete indexes for <b>{esc(username)}</b>:",
+    safe_edit(app, cq.message.chat.id, cq.message.id, f"🗑 Delete indexes for <b>{esc(username)}</b>:",
               reply_markup=InlineKeyboardMarkup(rows))
-    cq.answer()
 
 
 @app.on_callback_query(filters.regex(r"^igidxt:"))
@@ -223,10 +267,12 @@ def cb_igidx_user(client, cq):
 def cb_igidx_delete(client, cq):
     payload = cq.data.split(":", 1)[1]
     username, atype = payload.rsplit(":", 1)
-    n = state.delete_ig_index(username=None if atype == "all" else username,
+    # Keep username scoped even when atype == "all" so deleting one user
+    # NEVER wipes every other profile's archive indexes.
+    n = state.delete_ig_index(username=username,
                               archive_type=None if atype == "all" else atype)
-    label = "ALL types" if atype == "all" else atype
-    cq.answer(f"🗑 Deleted {n} ledger(s) ({label}).", show_alert=True)
+    label = f"ALL of @{username}" if atype == "all" else atype
+    safe_answer(cq, f"🗑 Deleted {n} ledger(s) ({label}).", show_alert=True)
     _send_index_manager(cq.message.chat.id, edit_msg=cq.message.id)
 
 
@@ -234,7 +280,7 @@ def cb_igidx_delete(client, cq):
 @guarded
 def cb_igidx_wipe(client, cq):
     n = state.delete_ig_index()
-    cq.answer(f"💥 Wiped {n} ledger(s). Next archives start fresh.", show_alert=True)
+    safe_answer(cq, f"💥 Wiped {n} ledger(s). Next archives start fresh.", show_alert=True)
     _send_index_manager(cq.message.chat.id, edit_msg=cq.message.id)
 
 
@@ -259,10 +305,10 @@ def cb_ig_toggle(client, cq):
 @app.on_callback_query(filters.regex(r"^igcancel:"))
 @guarded
 def cb_ig_cancel(client, cq):
+    safe_answer(cq)
     token = cq.data.split(":", 1)[1]
     state.pop_ig_picker_session(token)
-    safe_edit(cq, "Cancelled.")
-    cq.answer()
+    safe_edit(app, cq.message.chat.id, cq.message.id, "Cancelled.")
 
 
 @app.on_callback_query(filters.regex(r"^igstart:"))
@@ -271,14 +317,16 @@ def cb_ig_start(client, cq):
     token = cq.data.split(":", 1)[1]
     s = state.pop_ig_picker_session(token)
     if not s:
-        return cq.answer("This picker expired — send the link again.", show_alert=True)
+        return safe_answer(cq, "This picker expired — send the link again.", show_alert=True)
     if not s["selected"]:
-        return cq.answer("Select at least one option first.", show_alert=True)
+        return safe_answer(cq, "Select at least one option first.", show_alert=True)
 
     username, dest = s["username"], s["dest"]
+    custom_folder = s.get("folder")
+    extra_args = s.get("extra_args")
     types = sorted(s["selected"], key=["posts", "reels", "stories", "highlights", "tagged"].index)
-    cq.answer(f"Queued {len(types)} archive(s) for @{username}")
-    safe_edit(cq, f"⚡ Queued <b>{esc(', '.join(types))}</b> for @{esc(username)} → {config.DEST_LABEL[dest]}…")
+    safe_answer(cq, f"Queued {len(types)} archive(s) for @{username}")
+    safe_edit(app, cq.message.chat.id, cq.message.id, f"⚡ Queued <b>{esc(', '.join(types))}</b> for @{esc(username)} → {config.DEST_LABEL[dest]}…")
 
     if not state.ensure_free(config.MIN_FREE_MB):
         return cq.message.reply_text("❌ Disk full.")
@@ -313,11 +361,11 @@ def cb_ig_start(client, cq):
     # the summary. The picker's id is threaded through for that cleanup.
     state.task_queue.put((run_ig_multi_archive_job,
                            (client, chat_id, status.id, username, types, task_id, dest,
-                            anchor, cq.message.id)))
+                            anchor, cq.message.id, custom_folder, extra_args)))
 
 
 def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, dest,
-                             anchor=0, picker_msg_id=None):
+                             anchor=0, picker_msg_id=None, custom_folder=None, extra_args=None):
     """Archives every selected type for one profile, one type at a time
     (bounded resource use — see cb_ig_start), reporting combined live
     progress and a single combined completion summary on ONE message.
@@ -412,7 +460,8 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
 
             drive_folder = None
             if dest == "drive" and drive.enabled():
-                drive_folder = f"Instagram/{username}/{archive_type}"
+                base_folder = custom_folder.strip("/") if custom_folder else "Instagram"
+                drive_folder = f"{base_folder}/{username}/{archive_type}"
 
             archive_db = state.index_path(chat_id, username, archive_type)
             if not os.path.exists(archive_db):
@@ -423,11 +472,10 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                     logger.warning(f"[{task_id}] index restore from Drive skipped: {e}")
 
             url = ARCHIVE_URLS[archive_type].format(u=username)
-            args = ["gallery-dl", "--dest", type_dir, "--download-archive", archive_db]
-            args += GDL_TUNING_ARGS
-            if cookie_file:
-                args += ["--cookies", cookie_file]
-            args.append(url)
+            args = build_gdl_args(
+                type_dir, url, cookie_file=cookie_file,
+                archive_db=archive_db, extra_args=extra_args, is_ig=True,
+            )
 
             # Files land in the thread as plain posts: anchored to the
             # topic ROOT (no visible reply header), never to the bot's own
@@ -440,8 +488,7 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
                                    task_id=task_id, folder=drive_folder,
                                    caption_prefix=f"{icon.get(archive_type, '📷')} {archive_type.title()}",
                                    quiet=True, max_workers=config.UPLOAD_WORKERS,
-                                   on_sent=lambda fp, fs: _edit_live(cur[0]),
-                                   preserve_tree=False)
+                                   on_sent=lambda fp, fs: _edit_live(cur[0]))
 
             logger.info(f"[{task_id}] /ig {archive_type} for @{username} starting (dest={dest})")
             cur[0] = archive_type
@@ -477,18 +524,23 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
 
             threading.Thread(target=_watchdog, daemon=True).start()
 
-            full_log = []
+            # Bounded ring buffer (saves RAM on multi-thousand-post archives)
+            full_log = collections.deque(maxlen=30)
+            skipped = 0
             last_count = [0]
             try:
                 for line in iter(proc.stdout.readline, ""):
                     last_activity[0] = time.time()
                     if state.is_cancelled(task_id):
                         break
-                    full_log.append(line.rstrip())
-                    # live view refresh driven by the DISPATCHER's seen-count
-                    # (files landed on disk), not by stdout parsing
-                    if len(disp.seen) != last_count[0]:
-                        last_count[0] = len(disp.seen)
+                    ln = line.rstrip()
+                    if ln.startswith("# "):
+                        skipped += 1
+                    full_log.append(ln)
+                    with disp._scan_lock:
+                        seen_now = len(disp.seen)
+                    if seen_now != last_count[0]:
+                        last_count[0] = seen_now
                         _edit_live(archive_type)
             except (AttributeError, ValueError):
                 pass  # stdout closed by /cancel teardown — expected
@@ -516,13 +568,11 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
             # "downloaded" = files the dispatcher actually picked up off disk
             # (gallery-dl also downloads already-archived items' metadata without
             # producing files, which stdout counting over-reported).
-            downloaded = len(disp.seen)
-            # Items gallery-dl skipped because they were already in archive_db
-            # are emitted on stdout with a leading '# ' when gallery-dl skips them:
-            skipped = sum(1 for ln in full_log if ln.startswith("# "))
+            with disp._scan_lock:
+                downloaded = len(disp.seen)
             note = None
             if sent == 0 and downloaded == 0:
-                tail = "\n".join(full_log[-12:]).lower()
+                tail = "\n".join(list(full_log)[-12:]).lower()
                 note = "nothing new"
                 # Order matters: Cloudflare/TLS blocks (403/challenge) are
                 # NOT a cookie problem — blaming the cookie sent users on a
@@ -571,7 +621,10 @@ def run_ig_multi_archive_job(client, chat_id, msg_id, username, types, task_id, 
 
         if cancelled:
             header = "🛑 <b>Cancelled</b>"
-        elif total_uploaded == 0 and not any(st.get("note") for st in per_type.values() if st.get("note") != "needs a cookie profile"):
+        elif total_uploaded == 0 and not any(
+            st.get("note") for st in per_type.values()
+            if st.get("note") not in (None, "nothing new", "needs a cookie profile")
+        ):
             header = f"ℹ️ <b>Nothing new for @{esc(username)}</b>"
         else:
             header = f"✅ <b>@{esc(username)} archive complete!</b>"

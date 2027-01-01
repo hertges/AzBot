@@ -173,10 +173,7 @@ HELP = {
            "<b>Every download command supports:</b>\n"
            "• multiple links → one job per link (batch)\n"
            "• <code>| name</code> after a link → saved as that name (extension untouched)\n"
-           "• <code>#folder</code> → Drive uploads go into that folder (subfolders preserved)\n"
-           "• <code>-z</code> / <code>--zip</code> → pack output into one zip (works on every command)\n"
-           "• <code>-e</code> / <code>--unzip</code> → extract downloaded archive(s) (works on every command)\n"
-           "• <code>-p password</code> → archive password • <code>-s 500m</code> → per-job split size\n\n"
+           "• <code>#folder</code> → Drive uploads go into that folder (auto-created)\n\n"
            "<code>/m &lt;link&gt; | name #folder</code> — mirror to Drive\n"
            "<code>/l &lt;link&gt;</code> — leech to Telegram\n"
            "<code>/zm</code> / <code>/zl</code> — same, zipped into one file first\n"
@@ -186,8 +183,8 @@ HELP = {
            "<code>/seedr</code> — browse &amp; manage Seedr cloud files (leech, mirror, direct link, delete)\n"
            "<code>/gallery &lt;url&gt;</code> / <code>/g</code> — gallery-dl (files to chat)\n"
            "<code>/gm</code> / <code>/gallerym</code> — gallery-dl, files to Drive (<code>#folder</code> works)\n"
-           "<code>/galleryz</code> / <code>/galleryzm</code> — one zip → chat / Drive\n"
-           "<code>/galleryu</code> (<code>/gu</code>) / <code>/galleryum</code> (<code>/gum</code>) — download &amp; unpack archives → chat / Drive\n"
+           "<code>/galleryz</code> — one zip of everything → chat\n"
+           "<code>/galleryzm</code> — one zip → Drive\n"
            "<code>/clone &lt;url&gt;</code> / <code>/clonem</code> — wget mirror to chat / Drive\n"
            "<i>Raw binary flags after</i> <code>--</code> <i>pass straight through:</i> "
            "<code>/gallery &lt;url&gt; -- --range 1-5 --verbose</code>\n"
@@ -296,8 +293,7 @@ HELP = {
               "message deleted) · <code>/igtoken refresh</code> · <code>/igtoken status</code>\n"
               "<code>/seedrlogin [name]</code> — link Seedr via device code (saved to Drive)\n"
               "<code>/seedrlogin &lt;email&gt; &lt;pass&gt; [name]</code> — direct Seedr login (msg auto-deleted)\n"
-              "<code>/seedrlogin token &lt;tok&gt; [name]</code> — import a Seedr token\n"
-              "<code>/proxy</code> — live proxy, FlareSolverr solver, User-Agent &amp; WAF tester"),
+              "<code>/seedrlogin token &lt;tok&gt; [name]</code> — import a Seedr token"),
 }
 
 
@@ -376,14 +372,9 @@ def _cookie_list_text(chat_id):
     active = state.get_prefs(chat_id).get("active_cookie", "global")
     resolved = state.resolve_cookie_path(chat_id)
     rel = os.path.relpath(resolved, config._BASE_DIR) if resolved else "none (off)"
-    health_line = ""
-    if resolved:
-        h = state.cookie_health(resolved)
-        exp_warn = f" • ⚠️ <code>{h['expired']}</code> expired" if h["expired"] else ""
-        health_line = f"\n📊 Cookies: <code>{h['valid']}</code> active{exp_warn}"
     return (
         f"🍪 <b>Cookie profiles</b> — active: <code>{esc(active)}</code>\n"
-        f"📄 Using file: <code>{esc(rel)}</code>{health_line}\n\n"
+        f"📄 Using file: <code>{esc(rel)}</code>\n\n"
         "Tap a profile to switch, or ⚙️ to rename/delete."
     )
 
@@ -895,28 +886,34 @@ def cmd_mirror_leech(client, message):
 
     /igm <profile> — Instagram archive → Drive (per-type subfolders)
     /igl <profile> — Instagram archive → Telegram"""
-    from .utils import parse_payload, extract_global_flags
+    from .utils import parse_payload, split_ytdlp_format, split_dash_args, split_size_arg
     cmd = message.command[0]
     dest = "drive" if cmd in ("m", "zm", "y", "ytdl", "ym", "ytm") else "telegram"
+    zip_output = cmd in ("zm", "zl")
     if dest == "drive" and not drive.enabled():
         return message.reply_text("☁️ Drive isn't configured on this bot (missing GCP credentials in <code>.env</code>).")
 
     raw = ""
+    # A file sent WITH the command as its caption has no .text at all (and
+    # `filters.command` matches captions) — this line used to crash with
+    # AttributeError for the most natural "upload + /l" gesture.
     parts = (message.text or message.caption or "").split(maxsplit=1)
     if len(parts) > 1 and parts[1].strip():
         raw = parts[1].strip()
     elif message.reply_to_message and (message.reply_to_message.text or message.reply_to_message.caption):
         raw = message.reply_to_message.text or message.reply_to_message.caption
-
-    raw, flags = extract_global_flags(raw)
-    extra_cli_args = flags["extra_args"]
+    # Raw binary flags after a standalone '--' (gallery-dl/wget/aria2c passthrough — admin only).
+    raw, extra_cli_args = split_dash_args(raw)
     if extra_cli_args and not _is_admin(message.from_user):
         return message.reply_text("🔒 Passing raw CLI flags after <code>--</code> is restricted to the bot admin.")
-    ytdlp_format = flags["format_selector"]
-    split_bytes = flags["split_bytes"]
-    zip_output = (cmd in ("zm", "zl")) or bool(flags["zip"])
-    unzip_output = bool(flags["unzip"])
-    password = flags["password"]
+    # raw yt-dlp format selector: trailing " -f <selector>" (their own -f
+    # syntax, verbatim). Consumed here so rename/folder parsing never sees it.
+    raw, ytdlp_format = split_ytdlp_format(raw)
+    # Inline `-s 500m`: sets this chat's split-size preference (persisted;
+    # change it anytime in /settings → ✂️ Split size).
+    raw, _sb = split_size_arg(raw)
+    if _sb:
+        state.set_split_size_mb(message.chat.id, _sb // (1024 * 1024))
 
     links, rename, folder = parse_payload(raw)
 
@@ -964,16 +961,12 @@ def cmd_mirror_leech(client, message):
                 from .handlers_subproc import queue_subprocess_job
                 return queue_subprocess_job(client, message, "torrent", tname,
                                              dest=dest, zip_output=zip_output,
-                                             unzip_output=unzip_output, rename=rename,
-                                             password=password, split_bytes=split_bytes,
                                              extra_args=extra_cli_args, folder=folder,
                                              input_file=path)
             # "/m #folder" / "/m | name" as a REPLY to a file: the args
             # apply to the re-uploaded media — they used to be silently
             # dropped here, so #folder mirrored to Drive root.
             return queue_telegram_media_job(client, message, reply, dest, zip_output=zip_output,
-                                             unzip_output=unzip_output, password=password,
-                                             split_bytes=split_bytes,
                                              rename=rename, folder=folder)
         if reply and reply_text:
             # "/m #folder" replied to a message containing LINKS: the args
@@ -1023,8 +1016,7 @@ def cmd_mirror_leech(client, message):
         state.task_queue.put((run_batch_leech_job,
                                (client, message.chat.id, status.id, links, task_id,
                                 message.id, dest, zip_output, ytdlp_format, folder,
-                                file_anchor(message), extra_cli_args, unzip_output,
-                                password, split_bytes)))
+                                file_anchor(message), extra_cli_args)))
         return
 
     url = links[0]
@@ -1036,47 +1028,40 @@ def cmd_mirror_leech(client, message):
             f"⚠️ This exact link is already being downloaded (<code>{esc(active)}</code>). "
             f"Use /cancel {esc(active)} first if you really want it again.")
     _dispatch_one(client, message, cmd, url, dest, zip_output, rename, folder,
-                  format_selector=ytdlp_format, extra_args=extra_cli_args,
-                  unzip_output=unzip_output, password=password, split_bytes=split_bytes)
+                  format_selector=ytdlp_format, extra_args=extra_cli_args)
 
 
 def _dispatch_one(client, message, cmd, url, dest, zip_output, rename=None, folder=None,
-                  format_selector=None, extra_args=None, unzip_output=False,
-                  password=None, split_bytes=None):
+                  format_selector=None, extra_args=None):
     if cmd == "torrent":
         from .handlers_subproc import queue_subprocess_job
         return queue_subprocess_job(client, message, "torrent", url,
                                      dest=dest, zip_output=zip_output,
-                                     unzip_output=unzip_output, rename=rename,
-                                     password=password, split_bytes=split_bytes,
                                      extra_args=extra_args, folder=folder)
 
     host = _host_of(url)
     if any(host == h or host.endswith("." + h) for h in config.IG_HOSTS):
         from .handlers_instagram import dispatch_instagram
         return dispatch_instagram(client, message, url, dest,
-                                  extra_args=extra_args, folder=folder)
+                                  extra_args=extra_args, folder=folder,
+                                  zip_output=zip_output)
 
+    # Media-page links get the WZML-X-style quality picker (real resolutions
+    # + sizes). Direct files/magnets skip it. An explicit -f selector skips
+    # the picker entirely (the user already chose the format).
     if format_selector:
         return queue_leech_job(client, message, url, dest, zip_output,
                                 rename=rename, folder=folder,
-                                format_selector=format_selector,
-                                unzip_output=unzip_output, password=password,
-                                split_bytes=split_bytes)
+                                format_selector=format_selector)
     is_media_page = any(host == h or host.endswith("." + h) for h in config.YTDLP_AUTO_HOSTS)
     if is_media_page:
         return show_quality_picker(client, message, url, dest, zip_output,
-                                    rename=rename, folder=folder,
-                                    unzip_output=unzip_output, password=password,
-                                    split_bytes=split_bytes)
+                                    rename=rename, folder=folder)
     dispatch_link(client, message, url, dest, zip_output=zip_output,
-                  rename=rename, folder=folder, format_selector=format_selector,
-                  extra_args=extra_args, unzip_output=unzip_output,
-                  password=password, split_bytes=split_bytes)
+                  rename=rename, folder=folder, format_selector=format_selector)
 
 
-def show_quality_picker(client, message, url, dest, zip_output, rename=None, folder=None,
-                        unzip_output=False, password=None, split_bytes=None):
+def show_quality_picker(client, message, url, dest, zip_output, rename=None, folder=None):
     status = message.reply_text("🔎 Checking available qualities…")
     import concurrent.futures as _cf
     _ex = _cf.ThreadPoolExecutor(max_workers=1)
@@ -1142,27 +1127,22 @@ def show_quality_picker(client, message, url, dest, zip_output, rename=None, fol
     # not be mislabelled "one quality available" and auto-grabbed — that
     # just dies inside yt-dlp with "format is not available". With 0 the
     # picker (BEST button) is shown instead so the user can still proceed.
-    used_ck = bool(options[0].get("use_cookies", True)) if options else True
     if not is_playlist and len(video_opts) == 1:
         throttled_edit(client, message.chat.id, status.id,
                         f"🎬 <b>{esc(title[:70])}</b>\nOne quality available — grabbing it…",
                         force=True)
         return queue_leech_job(client, message, url, dest, zip_output,
-                                rename=rename, folder=folder,
-                                unzip_output=unzip_output, password=password,
-                                split_bytes=split_bytes, use_cookies=used_ck)
+                                rename=rename, folder=folder)
     try:
-        _do_picker(client, message, status.id, url, dest, zip_output, rename, folder, title, options,
-                   unzip_output=unzip_output, password=password, split_bytes=split_bytes, use_cookies=used_ck)
+        _do_picker(client, message, status.id, url, dest, zip_output, rename, folder, title, options)
     except Exception:
         logger.exception("picker render failed")
         dispatch_link(client, message, url, dest, zip_output=zip_output,
-                      rename=rename, folder=folder, unzip_output=unzip_output,
-                      password=password, split_bytes=split_bytes)
+                      rename=rename, folder=folder)
 
 
 def _do_picker(client, message, status_id, url, dest, zip_output, rename, folder, title, options,
-               token=None, unzip_output=False, password=None, split_bytes=None, use_cookies=True):
+               token=None):
     """WZML-X-style menu: one button per real format. Video-only formats
     auto-merge best audio on pick. The menu message STAYS after selection
     (user preference — the fresh job status message appears separately).
@@ -1174,8 +1154,7 @@ def _do_picker(client, message, status_id, url, dest, zip_output, rename, folder
     pointing autoclean + file anchoring at the wrong message."""
     if token is None:
         token = state.new_quality_session(url, dest, zip_output, message.id, file_anchor(message))
-        state.QualityExtra.save(token, rename=rename, folder=folder, unzip=unzip_output,
-                                password=password, split_bytes=split_bytes, use_cookies=use_cookies)
+        state.QualityExtra.save(token, rename=rename, folder=folder)
         state.PickerFormats.save(token, title, options)
     else:
         sess = state.get_quality_session(token)
@@ -1297,9 +1276,7 @@ def _launch_status_and_job(client, chat_id, reply_msg_id_unused, session,
                            (client, chat_id, status.id, session["url"], task_id,
                             session["reply_to"], session["dest"], session["zip_output"],
                             selector, extra.get("rename"), extra.get("folder"),
-                            None, True, session.get("file_anchor"), None, None,
-                            extra.get("unzip", False), extra.get("password"),
-                            extra.get("split_bytes"), extra.get("use_cookies", True))))
+                            None, True, session.get("file_anchor"))))
 
 
 # Legacy ytq: handler kept for the old bucket-style callbacks (in case an
@@ -1322,9 +1299,7 @@ def cb_quality_pick(client, cq):
                            (client, cq.message.chat.id, status.id, session["url"], task_id,
                             session["reply_to"], session["dest"], session["zip_output"], selector,
                             extra.get("rename"), extra.get("folder"),
-                            None, True, session.get("file_anchor"), None, None,
-                            extra.get("unzip", False), extra.get("password"),
-                            extra.get("split_bytes"), extra.get("use_cookies", True))))
+                            None, True, session.get("file_anchor"))))
 
 
 @app.on_callback_query(filters.regex(r"^ytqcancel:"))
@@ -1360,8 +1335,7 @@ def cb_quality_retry(client, cq):
 
 
 def queue_telegram_media_job(client, message, media_msg, dest, zip_output=False,
-                             rename=None, folder=None, unzip_output=False,
-                             password=None, split_bytes=None):
+                             rename=None, folder=None):
     """Handles `/m`/`/l` (etc.) used as a reply to a file already in the
     chat — re-downloads that file via Pyrogram and re-uploads it to the
     requested destination, instead of requiring a URL."""
@@ -1374,13 +1348,11 @@ def queue_telegram_media_job(client, message, media_msg, dest, zip_output=False,
     state.register_job(task_id, message.chat.id, status.id, "tg-media", task_dir)
     state.task_queue.put((run_telegram_media_job,
                            (client, message.chat.id, status.id, media_msg, task_id, message.id, dest,
-                            zip_output, rename, folder, file_anchor(message),
-                            unzip_output, password, split_bytes)))
+                            zip_output, rename, folder, file_anchor(message))))
 
 
 def run_telegram_media_job(client, chat_id, msg_id, media_msg, task_id, reply_to, dest,
-                           zip_output=False, rename=None, folder=None, file_anchor=None,
-                           unzip_output=False, password=None, split_bytes=None):
+                           zip_output=False, rename=None, folder=None, file_anchor=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     try:
@@ -1410,31 +1382,17 @@ def run_telegram_media_job(client, chat_id, msg_id, media_msg, task_id, reply_to
 
         fpath = fix_unknown_ext(fpath)
 
-        if unzip_output:
-            from . import archives as _arch
-            if _arch.is_archive_file(fpath):
-                from .handlers_zip import _finish_unzip
-                return _finish_unzip(
-                    client, chat_id, msg_id, task_id, fpath, task_dir, reply_to,
-                    dest=dest, folder=folder, file_anchor=file_anchor,
-                    password=password, split_bytes=split_bytes,
-                )
-
         if zip_output and fpath.lower().endswith(".zip"):
             # source is ALREADY a zip — re-zipping would build zpath == fpath
             # and ZipFile("w") truncates the just-downloaded file before
             # reading it (the ENOENT-on-upload crash). Send as-is.
             pass
         elif zip_output:
-            from .utils import zip_files as _zip_files
+            throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
+            import zipfile
             zpath = os.path.join(task_dir, os.path.splitext(os.path.basename(fpath))[0] + ".zip")
-            _zcb = ui.make_progress_cb(
-                client, chat_id, msg_id, task_id,
-                "📦", "Zipping", filename=os.path.basename(zpath),
-                total_hint=os.path.getsize(fpath),
-            )
-            _zip_files([fpath], zpath, progress_cb=_zcb,
-                       cancelled=lambda: state.is_cancelled(task_id))
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                zf.write(fpath, os.path.basename(fpath))
             os.remove(fpath)
             fpath = zpath
 
@@ -1444,17 +1402,10 @@ def run_telegram_media_job(client, chat_id, msg_id, media_msg, task_id, reply_to
         if dest == "telegram":
             throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", markup=cancel_kb(task_id), force=True)
             uploader.upload_to_telegram(client, chat_id, fpath, msg_id,
-                                        reply_to=file_anchor, task_id=task_id,
-                                        split_bytes=split_bytes)
+                                        reply_to=file_anchor, task_id=task_id)
         else:
-            _ucb = ui.make_progress_cb(
-                client, chat_id, msg_id, task_id,
-                "☁️", "Uploading to Drive", filename=rename or os.path.basename(fpath),
-                total_hint=size,
-            )
-            _ucb(0, size)
-            info = drive.upload_file_full(fpath, progress_cb=_ucb, task_id=task_id,
-                                          rename=rename, folder=folder, chat_id=chat_id)
+            throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
+            info = drive.upload_file_full(fpath, task_id=task_id, rename=rename, folder=folder, chat_id=chat_id)
             if info:
                 links.append(info["link"])
                 file_kb = mk_kb(info, [[
@@ -1505,26 +1456,28 @@ def _gdrive_file_id(url):
 
 
 def dispatch_link(client, message, url, dest, zip_output=False, rename=None, folder=None,
-                  format_selector=None, extra_args=None, unzip_output=False,
-                  password=None, split_bytes=None):
-    """Routes url to the right downloader carrying ALL global flags
-    (dest, zip_output, unzip_output, password, split_bytes, rename, folder, -f)."""
+                  format_selector=None, extra_args=None):
+    """Routes url to the right downloader based on what it looks like —
+    magnet/torrent, Instagram, a Google Drive file/folder link, or the
+    generic yt-dlp/direct-download path — carrying dest/zip/rename/folder
+    (and the raw yt-dlp -f selector, when given) through to whichever job
+    actually runs."""
     host = _host_of(url)
 
     if url.startswith("magnet:") or url.lower().endswith(".torrent"):
         from .handlers_subproc import queue_subprocess_job
         return queue_subprocess_job(client, message, "torrent", url, dest, zip_output,
-                                     extra_args=extra_args, folder=folder,
-                                     unzip_output=unzip_output, rename=rename,
-                                     password=password, split_bytes=split_bytes)
+                                     extra_args=extra_args, folder=folder)
 
+    # Google Drive — file, folder, uc, open?id and usercontent download
+    # forms. A recognized link ALWAYS routes to the Drive pipeline here;
+    # an unrecognized drive.google.com URL (the Drive UI itself — no file
+    # id) is rejected with a hint instead of silently going to yt-dlp.
     if host in ("drive.google.com", "drive.usercontent.google.com", "docs.google.com"):
         fid = _gdrive_file_id(url)
         if fid:
             return queue_gdrive_job(client, message, fid, dest, zip_output,
-                                     rename=rename, folder=folder,
-                                     unzip_output=unzip_output, password=password,
-                                     split_bytes=split_bytes)
+                                     rename=rename, folder=folder)
         return message.reply_text(
             "☁️ That's a Google Drive URL but I couldn't find a file/folder id in it.\n"
             "Open it in Drive and share the direct file or folder link "
@@ -1533,25 +1486,24 @@ def dispatch_link(client, message, url, dest, zip_output=False, rename=None, fol
     if any(host == h or host.endswith("." + h) for h in config.IG_HOSTS):
         from .handlers_instagram import dispatch_instagram
         return dispatch_instagram(client, message, url, dest,
-                                  extra_args=extra_args, folder=folder)
+                                  extra_args=extra_args, folder=folder,
+                                  zip_output=zip_output)
 
+    # anasty17 MLTB parity: route sites natively supported by gallery-dl
+    # (e.g. simpcity, kemono, coomer, bunkr, pixiv, danbooru…) directly to
+    # gallery-dl instead of letting yt-dlp's generic extractor 403 on them.
     if not format_selector and not engine.is_direct_file_link(url):
         from .handlers_subproc import is_gallery_dl_url, queue_subprocess_job
-        from . import net_helpers as _nh
-        if _nh.is_gofile_url(url) or is_gallery_dl_url(url):
+        if is_gallery_dl_url(url):
             logger.info(f"auto-routing gallery-dl supported site: {url}")
             return queue_subprocess_job(client, message, "gallery", url, dest, zip_output,
-                                         extra_args=extra_args, folder=folder,
-                                         unzip_output=unzip_output, rename=rename,
-                                         password=password, split_bytes=split_bytes)
+                                         extra_args=extra_args, folder=folder)
 
     queue_leech_job(client, message, url, dest, zip_output, rename=rename, folder=folder,
-                    format_selector=format_selector, extra_args=extra_args,
-                    unzip_output=unzip_output, password=password, split_bytes=split_bytes)
+                    format_selector=format_selector)
 
 
-def queue_gdrive_job(client, message, file_id, dest, zip_output=False, rename=None, folder=None,
-                     unzip_output=False, password=None, split_bytes=None):
+def queue_gdrive_job(client, message, file_id, dest, zip_output=False, rename=None, folder=None):
     if not drive.enabled():
         return message.reply_text(
             "☁️ That's a Google Drive link, but Drive isn't configured on this bot "
@@ -1560,20 +1512,17 @@ def queue_gdrive_job(client, message, file_id, dest, zip_output=False, rename=No
     if not state.ensure_free(config.MIN_FREE_MB):
         return message.reply_text("❌ Disk full, try again later.")
     task_id = new_task_id()
-    mode_icon = "📂" if unzip_output else ("📦" if zip_output else "")
-    tag = f" {mode_icon}→{config.DEST_LABEL[dest]}"
+    tag = f" 📦→{config.DEST_LABEL[dest]}" if zip_output else f" →{config.DEST_LABEL[dest]}"
     status = message.reply_text(f"🔎 Queued{tag} — <code>{esc(task_id)}</code>", reply_markup=cancel_kb(task_id))
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     state.register_job(task_id, message.chat.id, status.id, "gdrive", task_dir)
     state.task_queue.put((run_gdrive_job,
                            (client, message.chat.id, status.id, file_id, task_id, message.id,
-                            dest, zip_output, rename, folder, file_anchor(message),
-                            unzip_output, password, split_bytes)))
+                            dest, zip_output, rename, folder, file_anchor(message))))
 
 
 def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
-                   zip_output=False, rename=None, folder=None, file_anchor=None,
-                   unzip_output=False, password=None, split_bytes=None, cleanup=True):
+                   zip_output=False, rename=None, folder=None, file_anchor=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     try:
@@ -1592,7 +1541,7 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
 
         if meta.get("mimeType") == "application/vnd.google-apps.folder":
             # Overview FIRST (pure API, no downloads): what's inside, how big.
-            ov = _drive_folder_overview(meta["id"], account=src_acct)
+            ov = _drive_folder_overview(meta["id"])
             lines = [f"📂 <b>{esc(meta.get('name', 'folder'))}</b> — overview",
                      f"📄 {ov['files']} file(s) • 📦 {fmtsz(ov['bytes'])}"]
             bits = []
@@ -1606,78 +1555,29 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 bits.append(f"📎 {ov['other']} other")
             if bits:
                 lines.append(" · ".join(bits))
-
-            # Fast server-side recursive Drive-to-Drive folder mirror!
-            # Preserves the EXACT source folder name and full nested subfolder tree.
-            _ckind, _ = state.get_cloud_target(chat_id)
-            if dest == "drive" and not zip_output and not unzip_output and _ckind == "gdrive":
-                lines.append("⚡ Mirroring folder tree inside Google Drive (preserving structure)…")
-                throttled_edit(client, chat_id, msg_id, "\n".join(lines),
-                               markup=cancel_kb(task_id), force=True)
-                last_cb = [0.0]
-                def _fprog(copied, cbytes, cur_name):
-                    now = time.time()
-                    if now - last_cb[0] < 2.0 and copied < ov["files"]:
-                        return
-                    last_cb[0] = now
-                    throttled_edit(
-                        client, chat_id, msg_id,
-                        ui.transfer_card(
-                            "⚡", f"Mirroring {meta.get('name', 'folder')[:40]}",
-                            cur_name, copied, ov["files"],
-                            size_text=f"<code>{copied}</code> / <code>{ov['files'] or '?'}</code> files • <code>{fmtsz(cbytes)}</code>",
-                        ),
-                        markup=cancel_kb(task_id),
-                    )
-                res = drive.copy_folder_recursive(
-                    meta["id"], src_folder_name=meta.get("name"),
-                    folder=folder, rename=rename, chat_id=chat_id,
-                    src_account=src_acct, task_id=task_id,
-                    progress_cb=_fprog, fallback_dir=os.path.join(task_dir, "_fb"),
-                )
-                done_kb = mk_kb({"id": res["id"]}, [[
-                    InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{res['id']}"),
-                    InlineKeyboardButton("✏️ Rename", callback_data=f"qren:{res['id']}"),
-                ], [
-                    InlineKeyboardButton("🗑 Delete", callback_data=f"qdel:{res['id']}"),
-                ]])
-                summary = (
-                    f"⚡ <b>{esc(res['name'])}</b> (folder mirrored — structure preserved)\n"
-                    f"📄 <code>{res['copied']}</code> file(s) • 📁 <code>{res['folders']}</code> folder(s) • "
-                    f"📦 <code>{fmtsz(res['bytes'])}</code> → {config.DEST_LABEL[dest]}"
-                )
-                if folder:
-                    summary += f" 📁<code>{esc(folder)}</code>"
-                if res["errors"]:
-                    summary += f"\n⚠️ {len(res['errors'])} failed"
-                summary += f"\n{res['link']}"
-                throttled_edit(client, chat_id, msg_id, summary, markup=done_kb, force=True)
-                autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
-                return
-
             lines.append("⏳ Starting — every file is sent the moment it's downloaded "
                          "and deleted right after its upload…")
             throttled_edit(client, chat_id, msg_id, "\n".join(lines), force=True)
 
-            if unzip_output and not zip_output:
-                from .handlers_zip import run_unzip_drive_job
-                return run_unzip_drive_job(
-                    client, chat_id, msg_id, meta["id"], task_id, reply_to,
-                    dest=dest, folder=folder, file_anchor=file_anchor,
-                    password=password, split_bytes=split_bytes,
-                )
-
             if zip_output:
-                _download_gdrive_folder(client, chat_id, msg_id, task_id, meta, task_dir, account=src_acct)
+                # an archive needs every file on disk before it can be built
+                _download_gdrive_folder(client, chat_id, msg_id, task_id, meta, task_dir)
             else:
+                # Live-stream the folder: a LiveDispatcher watches task_dir
+                # WHILE the walk downloads, so each file is uploaded the
+                # moment it lands and deleted right after it's sent. The old
+                # behavior held the ENTIRE folder on disk before the first
+                # upload even started — both a "sent immediately" violation
+                # and a disk-space bomb on big folders.
+                # The overview totals feed a live "37/214 sent • 1.2 GB /
+                # 4.5 GB" position header on every progress edit.
                 disp = LiveDispatcher(client, chat_id, msg_id, task_dir, dest,
                                       reply_to=file_anchor, task_id=task_id, folder=folder,
                                       title=meta.get("name", "folder"),
-                                      total_files=ov["files"], total_bytes=ov["bytes"],
-                                      preserve_tree=True, split_bytes=split_bytes)
+                                      total_files=ov["files"], total_bytes=ov["bytes"])
                 try:
                     _download_gdrive_folder(client, chat_id, msg_id, task_id, meta, task_dir,
-                                            disp=disp, account=src_acct)
+                                            disp=disp)
                     if state.is_cancelled(task_id):
                         # route through finalize (not just stop()) so the
                         # executor threads shut down deterministically —
@@ -1707,7 +1607,7 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
             # (0 bytes local transfer, completes in <1s). Falls back to fast download+upload
             # if target is an rclone remote, zip is requested, or cross-account copy is denied.
             _ckind, _ = state.get_cloud_target(chat_id)
-            if dest == "drive" and not zip_output and not unzip_output and _ckind == "gdrive":
+            if dest == "drive" and not zip_output and _ckind == "gdrive":
                 try:
                     throttled_edit(client, chat_id, msg_id, "⚡ Copying server-side inside Google Drive…", force=True)
                     cinfo = drive.copy_file(
@@ -1742,42 +1642,28 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
         if not entries:
             return throttled_edit(client, chat_id, msg_id, "❌ Nothing to upload — the file may be empty.", force=True)
 
-        if unzip_output and not zip_output:
-            from . import archives as _arch
-            if len(entries) == 1 and _arch.is_archive_file(entries[0]):
-                from .handlers_zip import _finish_unzip
-                return _finish_unzip(
-                    client, chat_id, msg_id, task_id, entries[0], task_dir, reply_to,
-                    dest=dest, folder=folder, file_anchor=file_anchor,
-                    password=password, split_bytes=split_bytes,
-                )
-
         if zip_output:
-            from .utils import zip_files as _zip_files
+            throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
+            import zipfile
             zpath = os.path.join(config.DOWNLOAD_DIR, f"{task_id}.zip")
             try:
-                _zcb = ui.make_progress_cb(
-                    client, chat_id, msg_id, task_id,
-                    "📦", "Zipping", filename=rename or f"{meta.get('name', task_id)}.zip",
-                )
-                _zip_files(entries, zpath, base_dir=task_dir, progress_cb=_zcb,
-                           cancelled=lambda: state.is_cancelled(task_id))
+                with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                    for fp in entries:
+                        zf.write(fp, os.path.relpath(fp, task_dir))
+                # size/info/done_kb MUST be initialized here: the summary
+                # below reads all three, but `size` was never assigned in
+                # this branch (NameError) and info/done_kb only existed on
+                # the Drive path (UnboundLocalError for Telegram dest).
                 size = os.path.getsize(zpath)
                 info = None
                 done_kb = None
+                throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(size)}</code>)", force=True)
                 if dest == "telegram":
                     uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
-                                                reply_to=file_anchor, task_id=task_id,
-                                                split_bytes=split_bytes)
+                                                reply_to=file_anchor, task_id=task_id)
                 else:
-                    _ucb = ui.make_progress_cb(
-                        client, chat_id, msg_id, task_id,
-                        "☁️", "Uploading to Drive", filename=rename or os.path.basename(zpath),
-                        total_hint=size,
-                    )
-                    _ucb(0, size)
-                    info = drive.upload_file_full(zpath, progress_cb=_ucb, task_id=task_id,
-                                                  rename=rename, folder=folder, chat_id=chat_id)
+                    info = drive.upload_file_full(zpath, task_id=task_id, rename=rename,
+                                                  folder=folder, chat_id=chat_id)
                     if info:   # was the only Drive card with no buttons at all
                         done_kb = mk_kb(info, [[
                             InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{info['id']}"),
@@ -1820,14 +1706,9 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
                 uploader.upload_to_telegram(client, chat_id, fpath, msg_id,
                                             reply_to=file_anchor, task_id=task_id)
             else:
-                _ucb = ui.make_progress_cb(
-                    client, chat_id, msg_id, task_id,
-                    "☁️", "Uploading to Drive", filename=rename or os.path.basename(fpath),
-                    total_hint=size,
-                )
-                _ucb(0, size)
-                info = drive.upload_file_full(fpath, progress_cb=_ucb, task_id=task_id,
-                                              rename=rename, folder=folder, chat_id=chat_id)
+                throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
+                info = drive.upload_file_full(fpath, task_id=task_id, rename=rename,
+                                               folder=folder, chat_id=chat_id)
                 if info:
                     link = info["link"]
                     done_kb = mk_kb(info, [[
@@ -1853,12 +1734,11 @@ def run_gdrive_job(client, chat_id, msg_id, file_id, task_id, reply_to, dest,
         logger.exception(f"[{task_id}] gdrive job failed")
         throttled_edit(client, chat_id, msg_id, f"❌ Failed: <code>{esc(str(e)[:300])}</code>", force=True)
     finally:
-        if cleanup:
-            state.drop_job(task_id)
-            shutil.rmtree(task_dir, ignore_errors=True)
+        state.drop_job(task_id)
+        shutil.rmtree(task_dir, ignore_errors=True)
 
 
-def _drive_folder_overview(folder_id, account=None):
+def _drive_folder_overview(folder_id):
     """Cheap API-only walk (no downloads): counts files, sums bytes and
     buckets them by broad type, so the user gets an overview of what's
     inside a Drive folder link BEFORE anything is fetched. Capped at the
@@ -1876,7 +1756,7 @@ def _drive_folder_overview(folder_id, account=None):
     def walk(fid, depth):
         if depth > 8 or stats["files"] >= 2000:
             return
-        for f in drive.list_folder_any(fid, account=account):
+        for f in drive.list_folder_any(fid):
             if f.get("mimeType") == FOLDER_MIME:
                 walk(f["id"], depth + 1)
             else:
@@ -1928,7 +1808,7 @@ def _download_gdrive_single(client, chat_id, msg_id, task_id, meta, task_dir):
 
 
 def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_dir,
-                            disp=None, account=None):
+                            disp=None):
     """Walks a Drive folder, downloading each file. disp (the streaming
     dispatcher) makes download progress LIVE and unambiguous during the
     overlap: its header shows sent X/N, and a callback updates the
@@ -1940,7 +1820,7 @@ def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_
     def walk(folder_id, local_dir, depth=0):
         if state.is_cancelled(task_id) or depth > 8:
             return
-        for f in drive.list_folder_any(folder_id, account=account):
+        for f in drive.list_folder_any(folder_id):
             if state.is_cancelled(task_id):
                 return
             if f.get("mimeType") == "application/vnd.google-apps.folder":
@@ -1953,26 +1833,29 @@ def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_
                 fname = safe_filename(f.get("name"), f["id"])
                 expected_total = int(f.get("size") or 0)
 
+                def _dprog(done, ctotal, _n=[0], _fname=fname, _total=expected_total):
+                    # ctotal can read 0 on early chunks — fall back to the
+                    # Drive listing's known file size so the bar never shows
+                    # the bogus "176 MB / 0 B"
+                    if disp is None:
+                        return
+                    now = time.time()
+                    if now - _n[0] < 1.5 and done != _total:
+                        return
+                    _n[0] = now
+                    disp._set_download(_fname, done, ctotal or _total)
+
                 if disp is not None:
-                    def _dprog(done, ctotal, _n=[0], _fname=fname, _total=expected_total):
-                        now = time.time()
-                        if now - _n[0] < 1.5 and done != _total:
-                            return
-                        _n[0] = now
-                        disp._set_download(_fname, done, ctotal or _total)
                     disp._set_download(fname, 0, expected_total, force=True)
                 else:
-                    _dprog = ui.make_progress_cb(
-                        client, chat_id, msg_id, task_id,
-                        "⬇️", "Downloading from Drive",
-                        filename=fname, total_hint=expected_total,
-                    )
-                    _dprog(0, expected_total)
+                    throttled_edit(client, chat_id, msg_id,
+                                   f"⬇️ <b>Downloading from Drive…</b>\n<code>{esc(fname)}</code>",
+                                   markup=cancel_kb(task_id))
                 try:
                     drive.download_file_content(
                         f["id"], os.path.join(local_dir, fname),
                         task_id=task_id, mime_type=f.get("mimeType"),
-                        progress_cb=_dprog, account=account)
+                        progress_cb=_dprog)
                 except state.CancelledError:
                     raise
                 except Exception as e:
@@ -1986,11 +1869,9 @@ def _download_gdrive_folder(client, chat_id, msg_id, task_id, folder_meta, task_
 
 
 def queue_leech_job(client, message, url, dest, zip_output=False, format_selector=None,
-                    rename=None, folder=None, extra_args=None, unzip_output=False,
-                    password=None, split_bytes=None, use_cookies=True):
+                    rename=None, folder=None, extra_args=None):
     task_id = new_task_id()
-    mode_icon = "📂" if unzip_output else ("📦" if zip_output else "")
-    tag = f" {mode_icon}→{config.DEST_LABEL[dest]}"
+    tag = f" 📦→{config.DEST_LABEL[dest]}" if zip_output else f" →{config.DEST_LABEL[dest]}"
     status = message.reply_text(f"🔎 Queued{tag} — <code>{esc(task_id)}</code>", reply_markup=cancel_kb(task_id))
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     state.register_job(task_id, message.chat.id, status.id, "yt-dlp", task_dir)
@@ -1998,14 +1879,12 @@ def queue_leech_job(client, message, url, dest, zip_output=False, format_selecto
     state.task_queue.put((run_leech_job,
                            (client, message.chat.id, status.id, url, task_id, message.id, dest,
                             zip_output, format_selector, rename, folder,
-                            None, True, file_anchor(message), None, extra_args,
-                            unzip_output, password, split_bytes, use_cookies)))
+                            None, True, file_anchor(message), extra_args)))
 
 
 def run_batch_leech_job(client, chat_id, msg_id, urls, task_id, reply_to, dest,
                         zip_output=False, format_selector=None, folder=None,
-                        file_anchor=None, extra_args=None, unzip_output=False,
-                        password=None, split_bytes=None):
+                        file_anchor=None, extra_args=None):
     """Batch links in ONE job with the Drive-folder look: a single status
     message whose header tracks the batch (📂 Batch — 2/5 processed) while
     each link's own download/upload bar renders underneath it. Links are
@@ -2037,8 +1916,7 @@ def run_batch_leech_job(client, chat_id, msg_id, urls, task_id, reply_to, dest,
                               zip_output, format_selector, None, folder,
                               progress_prefix_fn=prefix_fn, cleanup=False,
                               file_anchor=file_anchor, on_sent=bump,
-                              extra_args=extra_args, unzip_output=unzip_output,
-                              password=password, split_bytes=split_bytes)
+                              extra_args=extra_args)
             except Exception as e:
                 batch["failed"] += 1
                 logger.warning(f"[{task_id}] batch link failed: {e}")
@@ -2071,8 +1949,7 @@ def run_batch_leech_job(client, chat_id, msg_id, urls, task_id, reply_to, dest,
 def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_output=False,
                   format_selector=None, rename=None, folder=None,
                   progress_prefix_fn=None, cleanup=True, file_anchor=None, on_sent=None,
-                  extra_args=None, unzip_output=False, password=None,
-                  split_bytes=None, use_cookies=True):
+                  extra_args=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     _source_thumb_url = None   # original video's thumbnail (YouTube etc.)
     t_start = time.time()
@@ -2119,28 +1996,6 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                                 f"📷 Instagram link — handed to <b>gallery-dl</b> "
                                 f"(job <code>{esc(sub_tid)}</code>).", force=True)
             return
-
-        # Batch support: if a Google Drive or Gofile/gallery-dl link arrived here
-        # (via run_batch_leech_job), run it inline instead of feeding it to yt-dlp.
-        _batch_fid = _gdrive_file_id(url)
-        if _batch_fid:
-            return run_gdrive_job(
-                client, chat_id, msg_id, _batch_fid, task_id, reply_to,
-                dest, zip_output=zip_output, rename=rename, folder=folder,
-                file_anchor=file_anchor, unzip_output=unzip_output,
-                password=password, split_bytes=split_bytes, cleanup=cleanup,
-            )
-        if not format_selector and not engine.is_direct_file_link(url):
-            from .handlers_subproc import is_gallery_dl_url, run_subprocess_job
-            from . import net_helpers as _nh_b
-            if _nh_b.is_gofile_url(url) or is_gallery_dl_url(url):
-                return run_subprocess_job(
-                    client, chat_id, msg_id, "gallery", url, task_id, reply_to,
-                    dest=dest, zip_output=zip_output, extra_args=extra_args,
-                    folder=folder, file_anchor=file_anchor,
-                    unzip_output=unzip_output, rename=rename,
-                    password=password, split_bytes=split_bytes, cleanup=cleanup,
-                )
         use_direct = engine.is_direct_file_link(url)
         probed_name = None
         if not use_direct and not known_site:
@@ -2178,8 +2033,7 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
             disp_holder = {}
             if zip_output:
                 result = engine.download(url, chat_id, msg_id, task_id, client, task_dir,
-                                         format_selector=format_selector,
-                                         use_cookies=use_cookies)
+                                         format_selector=format_selector)
                 if not isinstance(result, list):
                     files = []
                 else:
@@ -2187,28 +2041,22 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
                 if not files:
                     return throttled_edit(client, chat_id, msg_id,
                                           "❌ Playlist had no downloadable entries.", force=True)
-                from .utils import zip_files as _zip_files
+                throttled_edit(client, chat_id, msg_id,
+                               f"📦 Zipping {len(files)} item(s)…", force=True)
+                import zipfile
+                # zip name from the playlist title — entries are "NN - Title"
                 stem = re.sub(r"^\d+\s*[-.]\s*", "",
                               os.path.splitext(os.path.basename(files[0]))[0]) or task_id
                 zpath = os.path.join(task_dir, f"{stem}.zip")
-                _zcb = ui.make_progress_cb(
-                    client, chat_id, msg_id, task_id,
-                    "📦", f"Zipping {len(files)} item(s)", filename=f"{stem}.zip",
-                )
-                _zip_files(files, zpath, progress_cb=_zcb,
-                           cancelled=lambda: state.is_cancelled(task_id))
+                with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                    for fp in files:
+                        zf.write(fp, os.path.basename(fp))
                 size = os.path.getsize(zpath)
                 links = []
                 file_kb = None
                 if dest == "drive":
-                    _ucb = ui.make_progress_cb(
-                        client, chat_id, msg_id, task_id,
-                        "☁️", "Uploading to Drive", filename=rename or os.path.basename(zpath),
-                        total_hint=size,
-                    )
-                    _ucb(0, size)
-                    dinfo = drive.upload_file_full(zpath, progress_cb=_ucb, task_id=task_id,
-                                                   rename=rename, folder=folder, chat_id=chat_id)
+                    throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
+                    dinfo = drive.upload_file_full(zpath, task_id=task_id, rename=rename, folder=folder, chat_id=chat_id)
                     if dinfo:
                         links.append(dinfo["link"])
                         file_kb = mk_kb(dinfo, [[InlineKeyboardButton("🔗 Get link", callback_data=f"qlink:{dinfo['id']}")]])
@@ -2258,8 +2106,7 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
             result = engine.download(url, chat_id, msg_id, task_id, client, task_dir,
                                      format_selector=format_selector,
                                      on_entry_done=_on_entry,
-                                     progress_prefix_fn=progress_prefix_fn,
-                                     use_cookies=use_cookies)
+                                     progress_prefix_fn=progress_prefix_fn)
             if result is None:
                 # playlist streamed — every entry already dispatched
                 d = disp_holder.get("disp")
@@ -2298,31 +2145,17 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
         # showed up as "0 seconds" in the player). Re-tag from ffprobe.
         fpath = engine.fix_media_metadata(fpath)
 
-        if unzip_output and not zip_output:
-            from . import archives as _arch
-            if _arch.is_archive_file(fpath):
-                from .handlers_zip import _finish_unzip
-                return _finish_unzip(
-                    client, chat_id, msg_id, task_id, fpath, task_dir, reply_to,
-                    dest=dest, folder=folder, file_anchor=file_anchor,
-                    password=password, split_bytes=split_bytes,
-                )
-
         if zip_output and fpath.lower().endswith(".zip"):
             # source is ALREADY a zip — re-zipping would build zpath == fpath
             # and ZipFile("w") truncates the just-downloaded file before
             # reading it (the ENOENT-on-upload crash). Send as-is.
             pass
         elif zip_output:
-            from .utils import zip_files as _zip_files
+            throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
+            import zipfile
             zpath = os.path.join(task_dir, os.path.splitext(os.path.basename(fpath))[0] + ".zip")
-            _zcb = ui.make_progress_cb(
-                client, chat_id, msg_id, task_id,
-                "📦", "Zipping", filename=os.path.basename(zpath),
-                total_hint=os.path.getsize(fpath),
-            )
-            _zip_files([fpath], zpath, progress_cb=_zcb,
-                       cancelled=lambda: state.is_cancelled(task_id))
+            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                zf.write(fpath, os.path.basename(fpath))
             os.remove(fpath)
             fpath = zpath
 
@@ -2364,22 +2197,16 @@ def run_leech_job(client, chat_id, msg_id, url, task_id, reply_to, dest, zip_out
             uploader.upload_to_telegram(client, chat_id, fpath, msg_id,
                                         reply_to=file_anchor, task_id=task_id,
                                         video_meta=vmeta,
-                                        thumb_url=_source_thumb_url,
-                                        split_bytes=split_bytes)
+                                        thumb_url=_source_thumb_url)
             if on_sent:
                 try:
                     on_sent(fpath, size)
                 except Exception:
                     pass
         elif dest == "drive":
-            _ucb = ui.make_progress_cb(
-                client, chat_id, msg_id, task_id,
-                "☁️", "Uploading to Drive", filename=rename or os.path.basename(fpath),
-                total_hint=size, prefix_fn=progress_prefix_fn,
-            )
-            _ucb(0, size)
-            dinfo = drive.upload_file_full(fpath, progress_cb=_ucb, task_id=task_id,
-                                           rename=rename, folder=folder, chat_id=chat_id)
+            throttled_edit(client, chat_id, msg_id, "☁️ Uploading to Drive…", markup=cancel_kb(task_id), force=True)
+            dinfo = drive.upload_file_full(fpath, task_id=task_id, rename=rename,
+                                           folder=folder, chat_id=chat_id)
             if dinfo:
                 links.append(dinfo["link"])
                 file_kb = mk_kb(dinfo, [[
@@ -2501,13 +2328,11 @@ def auto_leech(client, message):
     # The old order grabbed the URL from raw text before stripping
     # "| rename" / "-f <selector>", so "https://x/v|Name" captured "|Name"
     # inside the URL and 404'd. Same order as cmd_mirror_leech.
-    from .utils import parse_payload, extract_global_flags, trim_url_tail
-    text, _gflags = extract_global_flags(text)
-    ytdlp_format = _gflags["format_selector"]
-    _zip_flag = bool(_gflags["zip"])
-    _unzip_flag = bool(_gflags["unzip"])
-    _pw_flag = _gflags["password"]
-    _sb_flag = _gflags["split_bytes"]
+    from .utils import parse_payload, split_ytdlp_format, split_size_arg, trim_url_tail
+    text, ytdlp_format = split_ytdlp_format(text)
+    text, _sb = split_size_arg(text)
+    if _sb:
+        state.set_split_size_mb(message.chat.id, _sb // (1024 * 1024))
     _links, rename, folder = parse_payload(text)
 
     # Zip-multi / unzip-multi sessions: bare link texts are COLLECTED,
@@ -2525,8 +2350,7 @@ def auto_leech(client, message):
     if magnet:
         logger.info(f"chat {message.chat.id} auto-leech: magnet link")
         return dispatch_link(client, message, trim_url_tail(magnet.group(0)),
-                             "telegram", zip_output=_zip_flag, rename=rename, folder=folder,
-                             unzip_output=_unzip_flag, password=_pw_flag, split_bytes=_sb_flag)
+                             "telegram", rename=rename, folder=folder)
 
     url = _links[0] if _links else None
     if not url:
@@ -2547,22 +2371,16 @@ def auto_leech(client, message):
     # download link used to get grabbed by yt-dlp's generic extractor,
     # which was the "why is a Drive link managed by yt-dlp" report)
     if host in ("drive.google.com", "drive.usercontent.google.com", "docs.google.com"):
-        return dispatch_link(client, message, url, "telegram", zip_output=_zip_flag,
-                             rename=rename, folder=folder, format_selector=ytdlp_format,
-                             unzip_output=_unzip_flag, password=_pw_flag, split_bytes=_sb_flag)
+        return dispatch_link(client, message, url, "telegram", rename=rename, folder=folder,
+                             format_selector=ytdlp_format)
     if any(host == h or host.endswith("." + h) for h in config.IG_HOSTS):
-        return dispatch_link(client, message, url, "telegram", zip_output=_zip_flag,
-                             rename=rename, folder=folder, unzip_output=_unzip_flag,
-                             password=_pw_flag, split_bytes=_sb_flag)
+        return dispatch_link(client, message, url, "telegram", rename=rename, folder=folder)
     is_media_page = any(host == h or host.endswith("." + h) for h in config.YTDLP_AUTO_HOSTS)
     if is_media_page:
         if ytdlp_format:
-            return dispatch_link(client, message, url, "telegram", zip_output=_zip_flag,
-                                 rename=rename, folder=folder, format_selector=ytdlp_format,
-                                 unzip_output=_unzip_flag, password=_pw_flag, split_bytes=_sb_flag)
-        return show_quality_picker(client, message, url, "telegram", _zip_flag,
-                                    rename=rename, folder=folder,
-                                    unzip_output=_unzip_flag, password=_pw_flag, split_bytes=_sb_flag)
-    dispatch_link(client, message, url, "telegram", zip_output=_zip_flag,
-                  rename=rename, folder=folder, format_selector=ytdlp_format,
-                  unzip_output=_unzip_flag, password=_pw_flag, split_bytes=_sb_flag)
+            return dispatch_link(client, message, url, "telegram", rename=rename,
+                                 folder=folder, format_selector=ytdlp_format)
+        return show_quality_picker(client, message, url, "telegram", False,
+                                    rename=rename, folder=folder)
+    dispatch_link(client, message, url, "telegram", rename=rename, folder=folder,
+                  format_selector=ytdlp_format)

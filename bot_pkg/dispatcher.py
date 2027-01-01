@@ -2,8 +2,8 @@ import os, re, time, threading, subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pyrogram.errors import FloodWait
 
-from . import state, uploader, drive, log, ui
-from .utils import throttled_edit, fix_unknown_ext, cancel_kb, fmtsz, esc, pbar
+from . import state, uploader, drive, log
+from .utils import throttled_edit, fix_unknown_ext, cancel_kb, fmtsz, esc
 
 logger = log.get(__name__)
 
@@ -33,8 +33,7 @@ class LiveDispatcher:
     def __init__(self, client, chat_id, msg_id, task_dir, dest, reply_to=None, task_id=None,
                  max_workers=None, rename=None, folder=None,
                  caption_prefix=None, title=None, total_files=None, total_bytes=None,
-                 quiet=False, on_sent=None, topic_root=None, watch=True,
-                 preserve_tree=True, split_bytes=None):
+                 quiet=False, on_sent=None, topic_root=None, watch=True):
         self.client = client
         self.chat_id = chat_id
         self.msg_id = msg_id
@@ -52,10 +51,6 @@ class LiveDispatcher:
         self.task_id = task_id
         self.rename = rename
         self.folder = folder
-        self.preserve_tree = preserve_tree
-        self.split_bytes = split_bytes
-        self.drive_links = []
-        self.drive_ids = []
         # caption_prefix — prepended to every uploaded file's caption
         # (e.g. "📸 Posts" on IG archive runs).
         self.caption_prefix = caption_prefix
@@ -120,7 +115,6 @@ class LiveDispatcher:
         # unified progress view state (see _render): (name, done, total)
         self._up_state = None
         self._dl_state = None
-        self._stage_line = None
         self._view_lock = threading.Lock()
         # watch=False → NO filesystem watcher: the caller submits files
         # explicitly (yt-dlp playlists — the watcher would sweep up yt-dlp's
@@ -184,66 +178,36 @@ class LiveDispatcher:
     def submit(self, fpath):
         self._futures.append(self._executor.submit(self._upload_one, fpath))
 
-    def pending_count(self):
-        """Number of files currently queued/uploading or buffered in album."""
-        n = sum(1 for f in list(self._futures) if not f.done())
-        with self._album_lock:
-            n += len(self._album)
-        return n
-
-    def set_stage_line(self, text, force=False):
-        """Show a secondary pipeline status line (e.g. live archive extraction
-        progress or low-disk pause) inside the unified card without flickering."""
-        with self._view_lock:
-            self._stage_line = text
-            rendered = self._render()
-        if not self.quiet:
-            throttled_edit(self.client, self.chat_id, self.msg_id, rendered,
-                           markup=cancel_kb(self.task_id) if self.task_id else None,
-                           force=force)
-
     def header_text(self):
-        """Live position line for multi-file jobs (known or streaming totals)."""
-        if self.total_files:
-            line = (f"📂 {esc(self.title or 'folder')} — "
-                    f"<b>{self.sent}</b>/{self.total_files} sent")
-            if self.total_bytes:
-                line += f" • {fmtsz(self.bytes_sent)} / {fmtsz(self.total_bytes)}"
-            return line
-        if self.title:
-            return (f"📂 {esc(self.title)} — "
-                    f"<b>{self.sent}</b> sent • <code>{fmtsz(self.bytes_sent)}</code>")
-        return ""
+        """Live position line for multi-file jobs with known totals:
+        '📂 Vacation — 37/214 sent • 1.2 GB / 4.5 GB'. Empty when totals
+        weren't provided (single files, IG, torrent jobs) — callers just
+        omit it, so existing progress texts are unchanged for them."""
+        if not self.total_files:
+            return ""
+        line = (f"📂 {esc(self.title or 'folder')} — "
+                f"<b>{self.sent}</b>/{self.total_files} sent")
+        if self.total_bytes:
+            line += f" • {fmtsz(self.bytes_sent)} / {fmtsz(self.total_bytes)}"
+        return line
 
     def _render(self, speed=""):
-        """ONE coherent view of the overlap: folder position + upload bar +
-        download bar. Both progress feeders render through here so the message
-        always shows real visual progress bars without flickering."""
+        """ONE coherent view of the overlap: folder position + upload line +
+        download line. Both progress feeders (upload callbacks AND the Drive
+        download callback) render through here — so the message never
+        flickers between separate "downloading" and "uploading" texts."""
         lines = []
         hdr = self.header_text()
         if hdr:
             lines.append(hdr)
         if self._up_state:
             name, done, total = self._up_state
-            if total and total > 0:
-                pct = max(0.0, min(100.0, done / total * 100.0))
-                bar_txt = f"{pbar(pct, 10)} <b>{pct:.0f}%</b> • <code>{fmtsz(done)}</code> / <code>{fmtsz(total)}</code>"
-            else:
-                bar_txt = f"{ui.pulse_bar(int(time.time()), 10)} • <code>{fmtsz(done)}</code>"
-            lines.append(
-                f"⬆️ <code>{esc(str(name)[:60])}</code>\n"
-                f"   {bar_txt}" + (f" • ⚡ <code>{esc(speed)}</code>" if speed else "")
-            )
+            bar = f"{fmtsz(done)} / {fmtsz(total)}" if total else fmtsz(done)
+            lines.append(f"⬆️ <code>{esc(name)}</code> — {bar}" + (f" ⚡ {speed}" if speed else ""))
         if self._dl_state:
             name, done, total = self._dl_state
-            if total and total > 0:
-                pct = max(0.0, min(100.0, done / total * 100.0))
-                bar_txt = f"{pbar(pct, 10)} <b>{pct:.0f}%</b> • <code>{fmtsz(done)}</code> / <code>{fmtsz(total)}</code>"
-            else:
-                bar_txt = f"{ui.pulse_bar(int(time.time()), 10)} • <code>{fmtsz(done)}</code>"
-            lines.append(f"⬇️ <code>{esc(str(name)[:60])}</code>\n   {bar_txt}")
-        if self._stage_line:
-            lines.append(self._stage_line)
+            bar = f"{fmtsz(done)} / {fmtsz(total)}" if total else fmtsz(done)
+            lines.append(f"⬇️ <code>{esc(name)}</code> — {bar}")
         return "\n".join(lines) or "☁️ Working…"
 
     def _set_upload(self, name, done, total, speed=""):
@@ -305,7 +269,7 @@ class LiveDispatcher:
             # a universally viewable file, sent as a looping animation.
             # GIFs can't ride photo+video albums either, so it still goes
             # alone — but as an animation, never a sticker.
-            if self.dest in ("telegram", "both") and os.path.splitext(fpath)[1].lower() == ".webp":
+            if os.path.splitext(fpath)[1].lower() == ".webp":
                 if uploader._is_animated_webp(fpath):
                     gif = os.path.splitext(fpath)[0] + ".gif"
                     if os.path.exists(gif):
@@ -439,8 +403,7 @@ class LiveDispatcher:
                 uploader.upload_to_telegram(self.client, self.chat_id, fpath, pmsg,
                                              reply_to=self.reply_to, task_id=self.task_id,
                                              video_meta=_meta, caption=cap,
-                                             progress_label=None if self.quiet else _label,
-                                             split_bytes=self.split_bytes)
+                                             progress_label=None if self.quiet else _label)
                 self._set_upload(None, 0, 0)   # clear upload line on completion
                 if os.path.splitext(fpath)[1].lower() in uploader.VIDEO_EXT and _meta:
                     self.quality = uploader._quality_line(_meta)
@@ -451,56 +414,24 @@ class LiveDispatcher:
                 _t0 = _t.time()
                 last = [0.0]
 
-                _dsamples = []
                 def _dprog(done, total, _n=[0]):
                     if self.quiet:
                         return
                     now = _t.time()
-                    tot = int(total or fsize or 0)
-                    if now - last[0] < 1.8 and (not tot or done < tot):
+                    if now - last[0] < 1.5 and done != total:
                         return
                     last[0] = now
-                    _dsamples.append((done, now))
-                    if len(_dsamples) > 6:
-                        _dsamples.pop(0)
-                    from .utils import smooth_speed as _ss, fmt_time as _ft
-                    spd = _ss(_dsamples)
-                    eta_s = None
-                    if tot > done > 0 and len(_dsamples) >= 2:
-                        dt = _dsamples[-1][1] - _dsamples[0][1]
-                        db = _dsamples[-1][0] - _dsamples[0][0]
-                        if dt > 0 and db > 0:
-                            eta_s = _ft(int((tot - done) / (db / dt)))
                     hdr = self.header_text()
-                    text = ui.transfer_card(
-                        "☁️", "Uploading to Drive", os.path.basename(fpath),
-                        done, tot,
-                        speed=spd if spd != "…" else None,
-                        eta=eta_s,
-                        prefix=hdr or None,
-                    )
-                    throttled_edit(self.client, self.chat_id, self.msg_id, text,
+                    throttled_edit(self.client, self.chat_id, self.msg_id,
+                                   ((hdr + "\n") if hdr else "")
+                                   + f"☁️ <b>Uploading to Drive</b>\n"
+                                   f"{progress_line('☁️', done, total, elapsed=now - _t0)}",
                                    markup=cancel_kb(self.task_id) if self.task_id else None,
-                                   force=(tot > 0 and done >= tot))
-                target_folder = self.folder
-                if self.preserve_tree and self.task_dir:
-                    try:
-                        rel_dir = os.path.relpath(os.path.dirname(fpath), self.task_dir)
-                        rel_dir = rel_dir.replace("\\", "/").strip("/")
-                        if rel_dir and rel_dir != "." and not rel_dir.startswith(".."):
-                            target_folder = f"{target_folder.strip('/')}/{rel_dir}" if target_folder else rel_dir
-                    except ValueError:
-                        pass
-                dinfo = drive.upload_file_full(fpath, task_id=self.task_id,
-                                               rename=self.rename, folder=target_folder,
-                                               chat_id=self.chat_id, progress_cb=_dprog)
-                if dinfo:
-                    with self._stats_lock:
-                        self.drive_links.append(dinfo["link"])
-                        self.drive_ids.append(dinfo["id"])
-                    logger.info(f"uploaded to Drive: {fpath} -> {dinfo['link']}")
-                else:
-                    raise RuntimeError("Drive upload returned nothing (account not configured?)")
+                                   force=(done == total))
+                link = drive.upload_file(fpath, task_id=self.task_id,
+                                         rename=self.rename, folder=self.folder,
+                                         chat_id=self.chat_id, progress_cb=_dprog)
+                logger.info(f"uploaded to Drive: {fpath} -> {link}")
             with self._stats_lock:
                 self.sent += 1
                 self.bytes_sent += fsize
@@ -712,7 +643,6 @@ class LiveDispatcher:
         self._executor.shutdown(wait=True)
         with self._view_lock:
             self._up_state = None
-            self._stage_line = None
             text = self._render()
         if not self.quiet:
             throttled_edit(self.client, self.chat_id, self.msg_id, text, force=True)

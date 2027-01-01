@@ -78,6 +78,16 @@ def _save(d):
             _cache.update(path=STORE, mtime=os.stat(STORE).st_mtime, data=dict(d))
         except OSError:
             _cache["mtime"] = None
+        if os.path.dirname(os.path.abspath(STORE)) == os.path.abspath(config.DATA_DIR):
+            try:
+                from . import datastore
+                threading.Thread(
+                    target=datastore.push_datafile,
+                    args=(STORE, "ig_token.json"),
+                    daemon=True,
+                ).start()
+            except Exception:
+                pass
     except Exception as e:
         logger.warning(f"ig_token: couldn't save token: {e}")
 

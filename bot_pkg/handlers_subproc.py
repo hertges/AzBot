@@ -82,20 +82,13 @@ def is_gallery_dl_url(url):
         return False
 
 
-def _gdl_env_for(url, use_curl_cffi=False):
+def _gdl_env_for(url):
     try:
-        from . import net_helpers
-        return net_helpers.subprocess_proxy_env(url, tool="gallery", use_curl_cffi=use_curl_cffi)
+        from . import proxy_mgr
+        scope = "ig" if "instagram.com" in (url or "").lower() else "gdl"
+        return proxy_mgr.subprocess_env(scope)
     except Exception:
         return None
-
-
-# File-host extractors where --download-archive should NOT skip re-runs
-# (users routinely run /gallery then /galleryu or /gm on the same Gofile/Bunkr link).
-_FILEHOST_SKIP_LEDGER = (
-    "gofile.io", "bunkr.", "bunkrr.", "cyberdrop.", "saint2.", "saint.",
-    "pixeldrain.com", "mega.nz", "mediafire.com", "anonfiles.", "catbox.moe",
-)
 
 
 def _delete_gdl_config():
@@ -218,177 +211,7 @@ def cb_gdlconf(client, cq):
     safe_edit(app, cq.message.chat.id, cq.message.id, text, reply_markup=kb)
 
 
-# ── /proxy — Live Proxy, FlareSolverr & User-Agent Manager (AdminOnly) ────
-def _render_proxy_card():
-    from . import net_helpers as _nh
-    nc = _nh.get_net_config()
-
-    def _val(key, env_val):
-        live = nc.get(key)
-        if live:
-            return f"🟢 <code>{esc(_nh.mask_proxy_creds(live))}</code> <i>(live)</i>"
-        if env_val:
-            return f"🔵 <code>{esc(_nh.mask_proxy_creds(env_val))}</code> <i>(.env)</i>"
-        return "<i>direct (none)</i>"
-
-    furl = _nh.flaresolverr_url()
-    f_lbl = f"🟢 <code>{esc(furl)}</code>" if furl else "<i>not set</i>"
-    ua = _nh.gdl_user_agent()
-    ua_lbl = f"<code>{esc(ua[:65])}</code>" if ua else "<i>auto (Chrome)</i>"
-    cffi_lbl = "🟢 installed (Chrome TLS)" if _nh.curl_cffi_available() else "🔴 missing"
-
-    rows = [
-        ("🌐 <b>Global proxy</b>", _val("proxy_global", config.PROXY_URL)),
-        ("🖼️ <b>gallery-dl proxy</b>", _val("proxy_gdl", config.GDL_PROXY)),
-        ("📺 <b>YouTube proxy</b>", _val("proxy_yt", config.YT_PROXY)),
-        ("📷 <b>Instagram proxy</b>", _val("proxy_ig", config.IG_PROXY)),
-        ("🛡️ <b>FlareSolverr</b>", f_lbl),
-        ("🕵️ <b>User-Agent</b>", ua_lbl),
-        ("⚡ <b>curl_cffi</b>", cffi_lbl),
-    ]
-    footer = (
-        "\n<b>Commands:</b>\n"
-        "• <code>/proxy set gdl http://user:pass@host:port</code> (or <code>global</code>/<code>yt</code>/<code>ig</code>)\n"
-        "• <code>/proxy solver http://127.0.0.1:8191/v1</code> (or <code>off</code>)\n"
-        "• <code>/proxy ua Mozilla/5.0 ...</code> (or <code>off</code>)\n"
-        "• <code>/proxy off gdl</code> (or <code>all</code>)\n"
-        "• <code>/proxy test https://simpcity.cr/...</code>"
-    )
-    return ui.card("🌐 Network, Proxy &amp; Anti-WAF", rows, footer=footer, quote_rows=True)
-
-
-@app.on_message(filters.command("proxy") & AdminOnly)
-@guarded
-def cmd_proxy(client, message):
-    from . import net_helpers as _nh
-    parts = (message.text or message.caption or "").split(maxsplit=2)
-    sub_cmd = parts[1].lower() if len(parts) > 1 else ""
-    rest = parts[2].strip() if len(parts) > 2 else ""
-
-    if not sub_cmd or sub_cmd in ("status", "show", "list"):
-        return message.reply_text(_render_proxy_card(), disable_web_page_preview=True)
-
-    scope_map = {
-        "global": "proxy_global", "all": "proxy_global",
-        "gdl": "proxy_gdl", "gallery": "proxy_gdl",
-        "yt": "proxy_yt", "youtube": "proxy_yt",
-        "ig": "proxy_ig", "instagram": "proxy_ig",
-    }
-
-    if sub_cmd == "set":
-        sp = rest.split(maxsplit=1)
-        if len(sp) < 2 or sp[0].lower() not in scope_map:
-            return message.reply_text(
-                "⚠️ Usage: <code>/proxy set &lt;global|gdl|yt|ig&gt; &lt;http://...|socks5://...&gt;</code>"
-            )
-        # Delete command message so proxy credentials don't linger in chat history
-        try:
-            message.delete()
-        except Exception:
-            pass
-        key = scope_map[sp[0].lower()]
-        val = sp[1].strip()
-        _nh.set_net_opt(key, val)
-        return client.send_message(
-            message.chat.id,
-            f"✅ Saved <b>{esc(sp[0].lower())}</b> proxy: "
-            f"<code>{esc(_nh.mask_proxy_creds(val))}</code>\n"
-            f"☁️ Mirrored to Drive (takes effect immediately, no restart needed).",
-            disable_web_page_preview=True,
-        )
-
-    if sub_cmd in ("off", "del", "clear", "rm"):
-        target = rest.lower() or "all"
-        if target == "all":
-            _nh.clear_all_net_opts()
-            return message.reply_text("🧹 Cleared all live <code>/proxy</code> overrides (falls back to <code>.env</code>).")
-        if target in ("solver", "flaresolverr"):
-            _nh.set_net_opt("flaresolverr_url", "")
-            return message.reply_text("🧹 Cleared live FlareSolverr URL.")
-        if target in ("ua", "useragent", "user-agent"):
-            _nh.set_net_opt("gdl_user_agent", "")
-            return message.reply_text("🧹 Cleared custom User-Agent.")
-        if target in scope_map:
-            _nh.set_net_opt(scope_map[target], "")
-            return message.reply_text(f"🧹 Cleared live <b>{esc(target)}</b> proxy.")
-        return message.reply_text("⚠️ Specify <code>global</code>, <code>gdl</code>, <code>yt</code>, <code>ig</code>, <code>solver</code>, <code>ua</code>, or <code>all</code>.")
-
-    if sub_cmd in ("solver", "flaresolverr"):
-        if not rest or rest.lower() in ("off", "none", "clear"):
-            _nh.set_net_opt("flaresolverr_url", "")
-            return message.reply_text("🧹 Cleared live FlareSolverr URL.")
-        _nh.set_net_opt("flaresolverr_url", rest)
-        return message.reply_text(
-            f"✅ FlareSolverr set to <code>{esc(rest)}</code> (saved &amp; mirrored to Drive)."
-        )
-
-    if sub_cmd in ("ua", "useragent", "user-agent"):
-        if not rest or rest.lower() in ("off", "none", "clear"):
-            _nh.set_net_opt("gdl_user_agent", "")
-            return message.reply_text("🧹 Cleared custom User-Agent.")
-        _nh.set_net_opt("gdl_user_agent", rest)
-        return message.reply_text(f"✅ gallery-dl User-Agent saved:\n<code>{esc(rest[:120])}</code>")
-
-    if sub_cmd == "test":
-        url = rest.split()[0] if rest else ""
-        if not url.startswith(("http://", "https://")):
-            return message.reply_text("⚠️ Usage: <code>/proxy test https://simpcity.cr/...</code>")
-        wait = message.reply_text(f"🧪 Probing <code>{esc(url[:70])}</code>…")
-        res = _nh.probe_url_waf(url, chat_id=message.chat.id)
-        if res.get("error"):
-            return safe_edit(
-                client, message.chat.id, wait.id,
-                f"❌ Probe error for <code>{esc(url[:70])}</code>:\n<code>{esc(res['error'])}</code>",
-            )
-        st = res["status"]
-        srv = res["server"] or "unknown"
-        solved = res["solved_by"]
-        if st and st < 400:
-            verdict = f"✅ Reachable (HTTP <code>{st}</code>)"
-        elif solved:
-            verdict = f"✅ Initial HTTP <code>{st}</code> (<code>{esc(srv)}</code>) — <b>bypassed via {esc(solved)}!</b>"
-        else:
-            verdict = (
-                f"❌ Blocked: HTTP <code>{st}</code> (<code>{esc(srv)}</code>)\n"
-                f"<i>Built-in DDoS-Guard solver did not clear this IP. "
-                f"Set an unblocked residential proxy via <code>/proxy set gdl &lt;proxy&gt;</code> "
-                f"or a FlareSolverr/Byparr instance via <code>/proxy solver &lt;url&gt;</code>.</i>"
-            )
-        rows = [
-            ("🌐 <b>Proxy</b>", f"<code>{esc(res['proxy'])}</code>"),
-            ("🍪 <b>Cookie</b>", f"<code>{esc(res['cookie'])}</code>"),
-            ("⚡ <b>curl_cffi</b>", "🟢 ON" if res["curl_cffi"] else "🔴 OFF"),
-            ("🛡️ <b>FlareSolverr</b>", "🟢 ON" if res["flaresolverr"] else "⚪ OFF"),
-            ("📡 <b>Result</b>", verdict),
-        ]
-        return safe_edit(
-            client, message.chat.id, wait.id,
-            ui.card("🧪 WAF / Proxy Probe", rows, quote_rows=True),
-            disable_web_page_preview=True,
-        )
-
-    message.reply_text(_render_proxy_card(), disable_web_page_preview=True)
-
-
-def _gdl_conf_has_key(cfg_path, dotted_key):
-    """True when user's gallery-dl.conf explicitly sets dotted_key (e.g. 'extractor.browser')."""
-    if not cfg_path or not os.path.isfile(cfg_path):
-        return False
-    try:
-        import json as _j
-        with open(cfg_path, encoding="utf-8-sig") as fh:
-            node = _j.load(fh)
-        for part in dotted_key.split("."):
-            if not isinstance(node, dict) or part not in node:
-                return False
-            node = node[part]
-        return True
-    except Exception:
-        return False
-
-
-def _build_args(cmd, url, task_dir, cookie_file, extra_args=None,
-                use_curl_cffi=False, user_agent=None):
+def _build_args(cmd, url, task_dir, cookie_file, extra_args=None):
     if cmd == "torrent":
         # WZML-X-style BT tuning: DHT (persisted across runs so the routing
         # table is warm), PEX/LPD discovery, unlimited peers, and
@@ -421,51 +244,12 @@ def _build_args(cmd, url, task_dir, cookie_file, extra_args=None,
         args.append(url)
         return args
     if cmd == "gallery":
-        import json as _j
-        from .handlers_instagram import GDL_TUNING_ARGS
-        from . import net_helpers as _nh
-
-        eff_ua = user_agent or _nh.gdl_user_agent()
-        args = _nh.gdl_cmd_prefix(use_curl_cffi=use_curl_cffi) + ["--dest", task_dir]
-        gdl_cfg = state.resolve_gdl_config()
-        if gdl_cfg:
-            args += ["--config", gdl_cfg]
-
-        # Apply GDL_TUNING_ARGS without clobbering keys the user explicitly
-        # configured in /gdlconf (gallery-dl.conf) or when an explicit UA is set.
-        i = 0
-        while i < len(GDL_TUNING_ARGS):
-            tok = GDL_TUNING_ARGS[i]
-            if tok == "-o" and i + 1 < len(GDL_TUNING_ARGS):
-                kv = GDL_TUNING_ARGS[i + 1]
-                k_name = kv.split("=", 1)[0].strip()
-                skip = False
-                if gdl_cfg and _gdl_conf_has_key(gdl_cfg, k_name):
-                    skip = True
-                if eff_ua and k_name in ("extractor.browser", "extractor.instagram.browser"):
-                    skip = True
-                if not skip:
-                    args += ["-o", kv]
-                i += 2
-            else:
-                args.append(tok)
-                i += 1
-
-        # Apply MLTB-style GALLERY_DL_OPTIONS env overrides
-        for k, v in (config.GALLERY_DL_OPTIONS or {}).items():
-            val_s = _j.dumps(v) if isinstance(v, (bool, int, float, list, dict)) else str(v)
-            args += ["-o", f"{k}={val_s}"]
-        if eff_ua:
-            args += [
-                "-o", f"extractor.user-agent={eff_ua}",
-                "-o", f"extractor.headers.User-Agent={eff_ua}",
-            ]
-        if cookie_file:
-            args += ["--cookies", cookie_file, "-o", "extractor.cookies-update=false"]
-        if extra_args:
-            args += list(extra_args)
-        args.append(url)
-        return args
+        from .handlers_instagram import build_gdl_args
+        is_ig = "instagram.com" in (url or "").lower()
+        return build_gdl_args(
+            task_dir, url, cookie_file=cookie_file,
+            extra_args=extra_args, is_ig=is_ig,
+        )
     if cmd == "clone":
         args = ["wget", "--mirror", "--convert-links", "--adjust-extension",
                 "--page-requisites", "--no-parent", "-e", "robots=off",
@@ -501,45 +285,38 @@ def _parse_aria2_error(lines):
     return None
 
 
-@app.on_message(filters.command([
-    "gallery", "g", "galleryl", "gm", "gallerym",
-    "galleryz", "galleryzm",
-    "galleryu", "gu", "galleryul", "galleryum", "gum",
-    "clone", "clonem",
-]) & Authorized)
+@app.on_message(filters.command(["gallery", "g", "galleryl", "gm", "gallerym",
+                                  "galleryz", "galleryzm", "clone", "clonem"]) & Authorized)
 @guarded
 def cmd_subprocess(client, message):
-    """gallery-dl & wget front-ends with global action flags:
-        /gallery /g /galleryl      — files to this chat
-        /gm /gallerym              — mirror files to Drive (#folder preserves subdirs)
-        /galleryz / /galleryzm     — pack into one zip → chat / Drive
-        /galleryu /gu /galleryul   — download & unpack archives → chat
-        /galleryum /gum            — download & unpack archives → Drive
-        /clone / /clonem           — wget mirror → chat / Drive
-    Global flags supported on ALL of the above:
-        -z/--zip  -e/--unzip  -p <password>  -s <size>  | rename  #folder  -- [raw flags]"""
-    from .utils import parse_payload, extract_global_flags
+    """gallery-dl front-ends:
+        /gallery /g /galleryl  — files to this chat (default)
+        /gm /gallerym          — mirror files to Drive (#folder works)
+        /galleryz              — one zip archive to this chat
+        /galleryzm             — one zip archive to Drive (#folder works)
+        /clone /clonem         — wget mirror to chat / Drive
+    Raw binary flags after a '--' separator are passed verbatim:
+        /gallery <url> -- --range 1-5 --verbose"""
+    from .utils import parse_payload
     cmd = message.command[0]
     _cmd_text = (message.text or message.caption or "").split(maxsplit=1)
     raw = _cmd_text[1] if len(_cmd_text) > 1 else ""
     if not raw.strip() and message.reply_to_message:
+        # reply mode, like /m: `/gallery` as a reply to a message holding links
         raw = message.reply_to_message.text or message.reply_to_message.caption or ""
-    raw, flags = extract_global_flags(raw)
-    extra_args = flags["extra_args"]
+    raw, extra_args = split_dash_args(raw)
     if extra_args and (not message.from_user or str(message.from_user.id) != config.ADMIN_ID):
         return message.reply_text("🔒 Passing raw CLI flags after <code>--</code> is restricted to the bot admin.")
     links, rename, folder = parse_payload(raw)
     if not links:
         return message.reply_text(
-            f"⚠️ Usage: <code>/{esc(cmd)} &lt;url&gt;</code> [links…] [-z|-e] [-p pass] [| name] [#folder]"
-            f" [<code>-- raw flags</code>]")
+            f"⚠️ Usage: <code>/{esc(cmd)} &lt;url&gt;</code> [links…] [#folder]"
+            f" <code>--</code> <code>[raw flags]</code>")
 
-    unzip_output = bool(flags["unzip"])
-    zip_output = bool(flags["zip"])
     if cmd in ("gallery", "g", "galleryl"):
-        tool, dest = "gallery", "telegram"
+        tool, dest, zip_output = "gallery", "telegram", False
     elif cmd in ("gm", "gallerym"):
-        tool, dest = "gallery", "drive"
+        tool, dest, zip_output = "gallery", "drive", False
         if not drive.enabled():
             return message.reply_text("☁️ Drive isn't configured — use <code>/gallery</code> instead.")
     elif cmd == "galleryz":
@@ -548,31 +325,20 @@ def cmd_subprocess(client, message):
         tool, dest, zip_output = "gallery", "drive", True
         if not drive.enabled():
             return message.reply_text("☁️ Drive isn't configured — use <code>/galleryz</code> instead.")
-    elif cmd in ("galleryu", "gu", "galleryul"):
-        tool, dest, unzip_output = "gallery", "telegram", True
-    elif cmd in ("galleryum", "gum"):
-        tool, dest, unzip_output = "gallery", "drive", True
-        if not drive.enabled():
-            return message.reply_text("☁️ Drive isn't configured — use <code>/galleryu</code> instead.")
     elif cmd == "clonem":
-        tool, dest = "clone", "drive"
+        tool, dest, zip_output = "clone", "drive", False
         if not drive.enabled():
             return message.reply_text("☁️ Drive isn't configured — use <code>/clone</code> instead.")
     else:  # clone
-        tool, dest = "clone", "telegram"
+        tool, dest, zip_output = "clone", "telegram", False
 
     for url in links:
-        queue_subprocess_job(
-            client, message, tool, url, dest=dest,
-            zip_output=zip_output, unzip_output=unzip_output,
-            extra_args=extra_args, folder=folder, rename=rename,
-            password=flags["password"], split_bytes=flags["split_bytes"],
-        )
+        queue_subprocess_job(client, message, tool, url, dest=dest,
+                             zip_output=zip_output, extra_args=extra_args, folder=folder)
 
 
 def queue_subprocess_job(client, message, cmd, url, dest="telegram", zip_output=False,
-                         extra_args=None, folder=None, anchor=None, input_file=None,
-                         unzip_output=False, rename=None, password=None, split_bytes=None):
+                         extra_args=None, folder=None, anchor=None, input_file=None):
     # input_file — a local .torrent downloaded from a replied Telegram file;
     # aria2c reads it directly and the job deletes it when done.
     def _drop_input():
@@ -581,7 +347,7 @@ def queue_subprocess_job(client, message, cmd, url, dest="telegram", zip_output=
                 os.remove(input_file)
             except OSError:
                 pass
-    if dest == "drive" and not drive.enabled():
+    if cmd == "gallery" and dest == "drive" and not drive.enabled():
         _drop_input()
         return message.reply_text("❌ Drive isn't configured on this bot.")
     if not state.ensure_free(config.MIN_FREE_MB):
@@ -589,8 +355,7 @@ def queue_subprocess_job(client, message, cmd, url, dest="telegram", zip_output=
         return message.reply_text("❌ Disk full, try again later.")
     task_id = new_task_id()
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
-    mode_icon = "📂📦" if (unzip_output and zip_output) else ("📂" if unzip_output else ("📦" if zip_output else ""))
-    tag = f"{mode_icon}→{config.DEST_LABEL[dest]}"
+    tag = f"📦→{config.DEST_LABEL[dest]}" if zip_output else f"→{config.DEST_LABEL[dest]}"
     status = message.reply_text(
         f"⚡ Queued <code>/{esc(cmd)}</code> {tag} — <code>{esc(task_id)}</code>",
         reply_markup=cancel_kb(task_id),
@@ -602,14 +367,13 @@ def queue_subprocess_job(client, message, cmd, url, dest="telegram", zip_output=
                            (client, message.chat.id, status.id, cmd, url, task_id, message.id,
                             dest, zip_output, extra_args, folder,
                             anchor if anchor is not None else file_anchor(message),
-                            input_file, unzip_output, rename, password, split_bytes)))
+                            input_file)))
     return task_id   # callers (e.g. the leech-job IG handoff) show which job took over
 
 
 def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                        dest="telegram", zip_output=False, extra_args=None, folder=None,
-                       file_anchor=None, input_file=None, unzip_output=False,
-                       rename=None, password=None, split_bytes=None, cleanup=True):
+                       file_anchor=None, input_file=None):
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     # Per-job temp cookie file via ExitStack (same lifetime as this job):
@@ -644,14 +408,13 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
     # into final filenames, so a >2s peer pause made the watcher upload
     # a half-downloaded file and DELETE it under aria2c. Torrent files
     # are submitted explicitly after the process exits (below).
-    disp = None if (zip_output or unzip_output) else LiveDispatcher(
+    disp = None if zip_output else LiveDispatcher(
         client, chat_id, msg_id, task_dir, dest, reply_to=file_anchor,
-        task_id=task_id, folder=folder, watch=(cmd != "torrent"),
-        split_bytes=split_bytes)
+        task_id=task_id, folder=folder, watch=(cmd != "torrent"))
     full_log = []
     try:
         seedr_ran = False
-        if cmd == "torrent" and not unzip_output:
+        if cmd == "torrent":
             from . import seedr_driver
             _tmode = state.get_torrent_mode(chat_id)
             _use_seedr = (_tmode == "seedr") or (_tmode == "auto" and seedr_driver.enabled())
@@ -675,36 +438,13 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                     return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
                 seedr_ran = True
         if not seedr_ran:
-            _cached_waf_ck, _cached_waf_ua = (None, None)
-            _init_use_cffi = False
-            if cmd == "gallery":
-                from . import net_helpers as _nh_pre
-                _cached_waf_ck, _cached_waf_ua = _nh_pre.get_cached_waf_cookies(url, existing_cookie_file=cookie_file)
-                if _cached_waf_ck:
-                    _init_use_cffi = True
-            args = _build_args(
-                cmd, input_file or url, task_dir,
-                _cached_waf_ck or cookie_file, extra_args,
-                use_curl_cffi=_init_use_cffi, user_agent=_cached_waf_ua,
-            )
+            args = _build_args(cmd, input_file or url, task_dir, cookie_file, extra_args)
             # Only attach --download-archive for gallery when it's NOT a single
             # Instagram post/reel (else re-leeching the same post/reel downloads
             # 0 items via the archive ledger and errors "❌ Nothing downloaded"),
             # and the user didn't already pass --download-archive in extra_args.
             from .handlers_instagram import POST_RE as _IG_POST_RE
-            _low_url = (url or "").lower()
-            _is_filehost = any(h in _low_url for h in _FILEHOST_SKIP_LEDGER)
-            if cmd == "gallery" and password and "gofile.io" in _low_url:
-                args = args[:-1] + ["-o", f"extractor.gofile.password={password}", args[-1]]
-            use_ledger = (
-                cmd == "gallery"
-                and not zip_output
-                and not unzip_output
-                and not _is_filehost
-                and not _IG_POST_RE.search(url)
-                and "--download-archive" not in (extra_args or [])
-            )
-            if use_ledger:
+            if cmd == "gallery" and not _IG_POST_RE.search(url) and "--download-archive" not in (extra_args or []):
                 if had_ledger:
                     try:
                         shutil.copyfile(archive_db, job_archive)
@@ -720,7 +460,7 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                            markup=cancel_kb(task_id), force=True)
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      universal_newlines=True, bufsize=1, start_new_session=True,
-                                     env=_gdl_env_for(url, use_curl_cffi=_init_use_cffi) if cmd == "gallery" else None)
+                                     env=_gdl_env_for(url) if cmd == "gallery" else None)
             state.attach_proc(task_id, proc)
 
             last_activity = [time.time()]
@@ -750,15 +490,6 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             last_walk = [0.0]
             t_start = time.time()
             torrent_name = ""
-            dir_mon = None
-            if cmd in ("gallery", "clone"):
-                dir_mon = ui.DirectoryProgressMonitor(
-                    client, chat_id, msg_id, task_id, task_dir,
-                    stage_icon="🖼️" if cmd == "gallery" else "🌐",
-                    stage_title="gallery-dl Downloading" if cmd == "gallery" else "Mirroring Website",
-                    disp=disp,
-                    last_activity=last_activity,
-                ).start()
             try:
                 for line in iter(proc.stdout.readline, ""):
                     last_activity[0] = time.time()
@@ -806,15 +537,27 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                             markup=cancel_kb(task_id),
                         )
                     elif cmd == "gallery":
-                        # Live progress bar & byte-growth tracking are driven by dir_mon;
-                        # keep disk backpressure active here when Drive upload lags downloads.
+                        # gallery-dl emits NO percentage (total unknown), so a
+                        # fake bar would lie — show a live count+size tracker
+                        # straight from the download dir instead (cheap walk).
                         if time.time() - last_walk[0] < 3:
                             continue
                         last_walk[0] = time.time()
+                        # DISK BACKPRESSURE: when Drive-upload (1 concurrent)
+                        # lags the downloader, the backlog eats disk. If free
+                        # space is critical, PAUSE progress polling (the
+                        # process keeps running; this loop just stops
+                        # pretending everything is fine) and keep warning until
+                        # the upload side drains enough of the backlog. Killing
+                        # the job would waste hours of fetch work; waiting is
+                        # correct because uploads delete files as they go.
                         waited = 0
                         while (state.disk_free_mb() < config.MIN_FREE_MB
                                and not state.is_cancelled(task_id)):
                             waited += 5
+                            # keep the stall watchdog fed while we pause —
+                            # gallery-dl blocking on a full pipe is intended
+                            # backpressure, not a stall
                             last_activity[0] = time.time()
                             if waited % 30 == 5:
                                 throttled_edit(client, chat_id, msg_id,
@@ -822,18 +565,26 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                                                f"waiting for uploads to drain the backlog…",
                                                markup=cancel_kb(task_id), force=True)
                             time.sleep(5)
+                        n_files, n_bytes = 0, 0
+                        for r, _, fs in os.walk(task_dir):
+                            for f in fs:
+                                try:
+                                    n_bytes += os.path.getsize(os.path.join(r, f))
+                                    n_files += 1
+                                except OSError:
+                                    pass
+                        last = line.strip()[:120]
+                        throttled_edit(client, chat_id, msg_id,
+                                       f"🖼️ gallery-dl — 📥 <b>{n_files}</b> file(s) • {fmtsz(n_bytes)}"
+                                       + (f"\n<code>{esc(last)}</code>" if last else ""),
+                                       markup=cancel_kb(task_id))
+                    elif cmd == "clone":
+                        throttled_edit(client, chat_id, msg_id, f"🌐 Mirroring…\n<code>{esc(line.strip()[:120])}</code>",
+                                        markup=cancel_kb(task_id))
             except (AttributeError, ValueError):
                 pass  # stdout closed by /cancel teardown — expected
-            finally:
-                if dir_mon is not None:
-                    dir_mon.stop()
 
             proc.wait()
-            if _cached_waf_ck:
-                try:
-                    os.remove(_cached_waf_ck)
-                except OSError:
-                    pass
             logger.info(f"[{task_id}] /{cmd} process exited with code {proc.returncode}")
             if proc.returncode != 0 and full_log:
                 _err_preview = " | ".join(ln for ln in full_log[-8:] if ln.strip())[:400]
@@ -868,201 +619,82 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
         if cmd == "gallery" and not state.is_cancelled(task_id):
             try:
                 from .handlers_instagram import POST_RE as _POST_RE
+                from . import proxy_mgr as _pm
                 _tail = "\n".join(full_log[-15:]).lower()
                 _has_real = any(
                     os.path.getsize(os.path.join(r, f)) > 0
                     and not f.endswith((".part", ".aria2"))
                     for r, _, fs in os.walk(task_dir) for f in fs)
+                _is_waf = any(k in _tail for k in ("403", "cloudflare", "challenge", "ddos", "429"))
+                # 1) Non-IG (or IG) WAF retry: try firefox TLS profile + optional FlareSolverr cookies
+                if not _has_real and _is_waf and not _POST_RE.search(url):
+                    solver_ck_path = None
+                    solver_ua = ""
+                    try:
+                        scookies, solver_ua = _pm.solve_via_flaresolverr(url, proxy=_pm.get_proxy("gdl"))
+                        if scookies:
+                            import tempfile as _tf
+                            ck_lines = ["# Netscape HTTP Cookie File"]
+                            if cookie_file and os.path.isfile(cookie_file):
+                                with open(cookie_file, encoding="utf-8", errors="replace") as _cf:
+                                    ck_lines += [ln.rstrip() for ln in _cf if ln.strip() and not ln.startswith("# Netscape")]
+                            for sc in scookies:
+                                dom = str(sc.get("domain") or "")
+                                if not dom or not sc.get("name"):
+                                    continue
+                                inc = "TRUE" if dom.startswith(".") else "FALSE"
+                                sec = "TRUE" if sc.get("secure") else "FALSE"
+                                exp = int(float(sc.get("expiry") or 0))
+                                ck_lines.append(f"{dom}\t{inc}\t{sc.get('path', '/')}\t{sec}\t{exp}\t{sc['name']}\t{sc.get('value', '')}")
+                            _t = _tf.NamedTemporaryFile(mode="w", prefix="azfs_", suffix=".txt", delete=False, encoding="utf-8")
+                            _t.write("\n".join(ck_lines) + "\n")
+                            _t.close()
+                            solver_ck_path = _t.name
+                        retry_extra = list(extra_args or []) + ["-o", "extractor.browser=firefox", "-o", "extractor.tls12=false"]
+                        if solver_ua:
+                            retry_extra += ["-o", f"extractor.user-agent={solver_ua}"]
+                        retry_args = _build_args("gallery", url, task_dir, solver_ck_path or cookie_file, retry_extra)
+                        throttled_edit(client, chat_id, msg_id,
+                                       "🛡️ WAF/403 detected — retrying gallery-dl with alternate TLS profile…",
+                                       markup=cancel_kb(task_id), force=True)
+                        rproc = subprocess.Popen(retry_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                 universal_newlines=True, bufsize=1, start_new_session=True,
+                                                 env=_gdl_env_for(url))
+                        state.attach_proc(task_id, rproc)
+                        for rln in iter(rproc.stdout.readline, ""):
+                            if state.is_cancelled(task_id):
+                                break
+                            full_log.append(rln.rstrip())
+                        rproc.wait()
+                    except Exception as _re:
+                        logger.warning(f"[{task_id}] gallery-dl WAF retry failed: {_re}")
+                    finally:
+                        if solver_ck_path:
+                            try:
+                                os.remove(solver_ck_path)
+                            except OSError:
+                                pass
+                # 2) Single IG post/reel fallback: gallery-dl -> yt-dlp (+curl_cffi chrome)
+                _has_real = any(
+                    os.path.getsize(os.path.join(r, f)) > 0
+                    and not f.endswith((".part", ".aria2"))
+                    for r, _, fs in os.walk(task_dir) for f in fs)
                 if (not _has_real and _POST_RE.search(url)
-                        and ("cloudflare" in _tail or "challenge" in _tail or "403" in _tail)):
-                    logger.warning(f"[{task_id}] gallery-dl blocked (403/Cloudflare) on single IG post — trying yt-dlp fallback")
+                        and any(k in _tail for k in ("cloudflare", "challenge", "ddos", "403", "429", "httperror"))):
+                    logger.warning(f"[{task_id}] gallery-dl blocked on single IG post — trying yt-dlp fallback")
                     throttled_edit(client, chat_id, msg_id,
-                                   "🛡️ gallery-dl was blocked (403/Cloudflare) — retrying via yt-dlp…",
+                                   "🛡️ gallery-dl was blocked — retrying via yt-dlp (Chrome TLS)…",
                                    markup=cancel_kb(task_id), force=True)
                     try:
                         from . import engine as _engine
                         _engine.download(url, chat_id, msg_id, task_id, client, task_dir,
                                          impersonate="chrome")
-                        full_log.append("[fallback] yt-dlp download attempted after gallery-dl 403/Cloudflare block")
+                        full_log.append("[fallback] yt-dlp download attempted after gallery-dl block")
                     except Exception as _fe:
                         logger.warning(f"[{task_id}] yt-dlp IG fallback failed: {_fe}")
                         full_log.append(f"[fallback] yt-dlp also failed: {_fe}")
             except Exception as _e:
-                logger.warning(f"[{task_id}] IG fallback check failed: {_e}")
-
-        # ── Automatic 403 / DDoS-Guard / Cloudflare bypass cascade ────────
-        # 1. Built-in DDoS-Guard JS solver (check.ddos-guard.net/check.js)
-        # 2. FlareSolverr / Byparr (when configured via .env or /proxy solver)
-        # 3. Retry gallery-dl via bot_pkg.gdl_runner (Chrome TLS impersonation)
-        if cmd == "gallery" and not state.is_cancelled(task_id):
-            from . import net_helpers as _nh
-            _has_real_gdl = any(
-                os.path.getsize(os.path.join(r, f)) > 0
-                and not f.endswith((".part", ".aria2"))
-                for r, _, fs in os.walk(task_dir) for f in fs
-            )
-            _tail_cf = "\n".join(full_log[-15:]).lower()
-            if (not _has_real_gdl
-                    and any(k in _tail_cf for k in ("cloudflare", "challenge", "403", "ddos", "turnstile", "captcha"))):
-                throttled_edit(
-                    client, chat_id, msg_id,
-                    "🛡️ 403 / WAF detected — solving challenge &amp; retrying with Chrome TLS…",
-                    markup=cancel_kb(task_id), force=True,
-                )
-                waf_ck, waf_ua, waf_method = _nh.solve_waf_challenge(url, existing_cookie_file=cookie_file)
-                should_retry_cffi = bool(waf_ck) or (_nh.curl_cffi_available() and not _init_use_cffi)
-                if should_retry_cffi and not state.is_cancelled(task_id):
-                    try:
-                        tag_m = waf_method or "Chrome TLS"
-                        throttled_edit(
-                            client, chat_id, msg_id,
-                            f"🛡️ Retrying gallery-dl via <b>{esc(tag_m)}</b>…",
-                            markup=cancel_kb(task_id), force=True,
-                        )
-                        cf_args = _build_args(
-                            "gallery", url, task_dir, waf_ck or cookie_file,
-                            extra_args=extra_args, use_curl_cffi=True, user_agent=waf_ua,
-                        )
-                        p2 = subprocess.Popen(
-                            cf_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            universal_newlines=True, bufsize=1, start_new_session=True,
-                            env=_gdl_env_for(url, use_curl_cffi=True),
-                        )
-                        state.attach_proc(task_id, p2)
-                        with ui.DirectoryProgressMonitor(
-                            client, chat_id, msg_id, task_id, task_dir,
-                            stage_icon="🖼️", stage_title=f"gallery-dl ({tag_m})",
-                            disp=disp,
-                        ):
-                            for ln in iter(p2.stdout.readline, ""):
-                                if state.is_cancelled(task_id):
-                                    break
-                                full_log.append(ln.rstrip())
-                            p2.wait()
-                    finally:
-                        if waf_ck:
-                            try:
-                                os.remove(waf_ck)
-                            except OSError:
-                                pass
-
-            # ── Gofile API v2 fallback when gallery-dl yields 0 files ──
-            _has_real_gdl = any(
-                os.path.getsize(os.path.join(r, f)) > 0
-                and not f.endswith((".part", ".aria2"))
-                for r, _, fs in os.walk(task_dir) for f in fs
-            )
-            if not _has_real_gdl and _nh.is_gofile_url(url) and not state.is_cancelled(task_id):
-                try:
-                    logger.info(f"[{task_id}] gallery-dl returned empty on Gofile — retrying via Gofile API v2")
-                    throttled_edit(
-                        client, chat_id, msg_id,
-                        "⬇️ Resolving Gofile directly via API…",
-                        markup=cancel_kb(task_id), force=True,
-                    )
-                    _nh.download_gofile(
-                        url, task_dir, chat_id=chat_id, msg_id=msg_id,
-                        task_id=task_id, client=client, password=password,
-                    )
-                except state.CancelledError:
-                    return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                except Exception as _gfe:
-                    logger.warning(f"[{task_id}] Gofile API fallback failed: {_gfe}")
-                    full_log.append(f"[gofile-api] {_gfe}")
-
-        # ── Global Unzip stage (-e / --unzip / /galleryu / /galleryum) ────
-        if unzip_output and not state.is_cancelled(task_id):
-            from . import archives as _arch
-            has_dl = any(
-                os.path.getsize(os.path.join(r, f)) > 0
-                and not f.endswith((".part", ".aria2", ".torrent"))
-                for r, _, fs in os.walk(task_dir) for f in fs
-            )
-            if not has_dl:
-                log_tail = "\n".join(full_log[-15:])
-                err = _parse_aria2_error(full_log)
-                return throttled_edit(
-                    client, chat_id, msg_id,
-                    "❌ Nothing downloaded.\n" + (f"<code>{esc(err)}</code>\n" if err else "")
-                    + f"<pre>{esc(log_tail[-1200:])}</pre>",
-                    force=True,
-                )
-            extract_root = os.path.join(config.DOWNLOAD_DIR, f"{task_id}_unpacked")
-            os.makedirs(extract_root, exist_ok=True)
-            if not zip_output:
-                # Stream extracted files straight to Telegram/Drive & delete each
-                # right after upload with low-disk backpressure (~1x disk needed!)
-                disp = LiveDispatcher(
-                    client, chat_id, msg_id, extract_root, dest, reply_to=file_anchor,
-                    task_id=task_id, folder=folder, watch=False, preserve_tree=True,
-                    split_bytes=split_bytes, title=folder or "Unpacked",
-                )
-                try:
-                    def _urep(txt, force=False):
-                        try:
-                            disp.set_stage_line(txt, force=force)
-                        except Exception:
-                            pass
-
-                    n_arch, arch_errs = _arch.unpack_dir_archives(
-                        task_dir, extract_root, password=password,
-                        report=_urep, cancelled=lambda: state.is_cancelled(task_id),
-                        on_file_ready=disp.submit,
-                        has_inflight_fn=lambda: disp.pending_count() > 0,
-                    )
-                    if state.is_cancelled(task_id):
-                        disp.stop()
-                        shutil.rmtree(extract_root, ignore_errors=True)
-                        return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                    disp.set_stage_line(None)
-                    sent, errors = disp.finalize(timeout=3600)
-                    shutil.rmtree(extract_root, ignore_errors=True)
-                    if state.is_cancelled(task_id):
-                        return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                    from .handlers_zip import _render_unzip_summary
-                    _render_unzip_summary(
-                        client, chat_id, msg_id, reply_to, dest, folder,
-                        disp, sent, errors, extract_errs=arch_errs,
-                    )
-                    if cmd == "gallery":
-                        _commit_archive()
-                    return
-                except state.CancelledError:
-                    disp.stop()
-                    shutil.rmtree(extract_root, ignore_errors=True)
-                    return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                except BaseException:
-                    disp.stop()
-                    shutil.rmtree(extract_root, ignore_errors=True)
-                    raise
-            else:
-                try:
-                    def _urep(txt, force=False):
-                        try:
-                            throttled_edit(client, chat_id, msg_id, txt, markup=cancel_kb(task_id), force=force)
-                        except Exception:
-                            pass
-
-                    n_arch, arch_errs = _arch.unpack_dir_archives(
-                        task_dir, extract_root, password=password,
-                        report=_urep, cancelled=lambda: state.is_cancelled(task_id),
-                    )
-                    if state.is_cancelled(task_id):
-                        return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                    if arch_errs and not any(os.walk(extract_root)):
-                        return throttled_edit(
-                            client, chat_id, msg_id,
-                            f"❌ Extraction failed:\n<code>{esc(arch_errs[0][:300])}</code>",
-                            force=True,
-                        )
-                    shutil.rmtree(task_dir, ignore_errors=True)
-                    shutil.move(extract_root, task_dir)
-                except state.CancelledError:
-                    shutil.rmtree(extract_root, ignore_errors=True)
-                    return throttled_edit(client, chat_id, msg_id, "🛑 Cancelled.", force=True)
-                except Exception:
-                    shutil.rmtree(extract_root, ignore_errors=True)
-                    raise
+                logger.warning(f"[{task_id}] gallery fallback check failed: {_e}")
 
         if zip_output:
             has_files = any(os.path.getsize(os.path.join(r, f)) > 0
@@ -1077,38 +709,18 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
                     force=True,
                 )
             throttled_edit(client, chat_id, msg_id, "📦 Zipping…", force=True)
-            if rename:
-                _zname = rename.strip()
-                if not _zname.lower().endswith(".zip"):
-                    _zname += ".zip"
-                from .utils import safe_filename as _sfn
-                _zname = _sfn(_zname, f"{task_id}.zip")
-            else:
-                _zname = f"{folder or task_id}.zip"
-            zpath = os.path.join(config.DOWNLOAD_DIR, f"{task_id}_{_zname}")
+            zpath = os.path.join(config.DOWNLOAD_DIR, f"{task_id}.zip")
             try:
-                _zcb = ui.make_progress_cb(
-                    client, chat_id, msg_id, task_id,
-                    "📦", "Zipping Archive", filename=_zname,
-                )
-                zip_dir(task_dir, zpath, progress_cb=_zcb,
-                        cancelled=lambda: state.is_cancelled(task_id))
+                zip_dir(task_dir, zpath)
                 zip_size = os.path.getsize(zpath)
                 throttled_edit(client, chat_id, msg_id, f"☁️ Uploading… (<code>{fmtsz(zip_size)}</code>)", markup=cancel_kb(task_id), force=True)
                 done_kb = None
                 link = None
                 if dest == "telegram":
                     uploader.upload_to_telegram(client, chat_id, zpath, msg_id,
-                                                reply_to=file_anchor, task_id=task_id,
-                                                split_bytes=split_bytes)
+                                                reply_to=file_anchor, task_id=task_id)
                 elif dest == "drive" and drive.enabled():
-                    _ucb = ui.make_progress_cb(
-                        client, chat_id, msg_id, task_id,
-                        "☁️", "Uploading to Drive", filename=rename or _zname,
-                        total_hint=zip_size,
-                    )
-                    info = drive.upload_file_full(zpath, progress_cb=_ucb, task_id=task_id,
-                                                  rename=rename or _zname,
+                    info = drive.upload_file_full(zpath, task_id=task_id,
                                                   folder=folder, chat_id=chat_id)
                     if info:
                         link = info["link"]
@@ -1189,9 +801,11 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             hint = ""
             low_tail = log_tail.lower()
             if "403" in low_tail or "cloudflare" in low_tail or "ddos" in low_tail or "challenge" in low_tail:
+                _pscope = "ig" if "instagram.com" in (url or "").lower() else "gdl"
                 hint = (
                     "\n💡 <b>403 / WAF block:</b> This server's datacenter IP is blocked by DDoS-Guard/Cloudflare. "
-                    "This server's datacenter IP is blocked even after DDoS-Guard + Chrome TLS bypass. Set a residential proxy with <code>/proxy set gdl &lt;proxy&gt;</code> or FlareSolverr with <code>/proxy solver &lt;url&gt;</code> (run <code>/proxy test &lt;url&gt;</code> to verify)."
+                    f"Set an unblocked proxy with <code>/proxy set {_pscope} &lt;proxy_url&gt;</code> "
+                    "or FlareSolverr with <code>/proxy solver &lt;url&gt;</code> (test with <code>/proxy test &lt;url&gt;</code>)."
                 )
             elif "authrequired" in low_tail or "authenticationerror" in low_tail or "logged-in" in low_tail:
                 hint = "\n💡 Site requires login cookies — export a Netscape <code>cookies.txt</code> while logged in and upload via <code>/cookie &lt;site&gt;</code>."
@@ -1203,14 +817,8 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             )
 
         summary = f"✅ {sent} file(s) → {config.DEST_LABEL[dest]}"
-        if folder and dest == "drive":
-            summary += f" 📁<code>{esc(folder)}</code>"
         if errors:
             summary += f"\n⚠️ {len(errors)} failed."
-        if dest == "drive" and getattr(disp, "drive_links", None):
-            summary += "\n" + "\n".join(disp.drive_links[:8])
-            if len(disp.drive_links) > 8:
-                summary += f"\n… +{len(disp.drive_links) - 8} more"
         throttled_edit(client, chat_id, msg_id, summary, force=True)
         autoclean_if_enabled(client, chat_id, msg_id, reply_to, dest)
         if cmd == "gallery":
@@ -1242,7 +850,6 @@ def run_subprocess_job(client, chat_id, msg_id, cmd, url, task_id, reply_to,
             # an error exit (no finalize) the watcher thread would otherwise
             # spin forever over a deleted task_dir.
             disp.stop()
-        if cleanup:
-            state.drop_job(task_id)
-            state.drop_url_by_task(task_id)
-            shutil.rmtree(task_dir, ignore_errors=True)
+        state.drop_job(task_id)
+        state.drop_url_by_task(task_id)
+        shutil.rmtree(task_dir, ignore_errors=True)

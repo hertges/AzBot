@@ -31,8 +31,11 @@ logger = log.get(__name__)
 _server = None
 
 
+MAX_WEBHOOK_BYTES = 1024 * 1024   # 1 MB hard ceiling to prevent OOM DoS
+
+
 def _valid_signature(raw, header):
-    if not header or not header.startswith("sha256="):
+    if not config.IG_APP_SECRET or not header or not header.startswith("sha256="):
         return False
     want = hmac.new(config.IG_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
     return hmac.compare_digest(want, header.split("=", 1)[1].strip())
@@ -57,8 +60,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._plain(404)
         from urllib.parse import parse_qs, urlparse
         q = parse_qs(urlparse(self.path).query)
+        tok_in = q.get("hub.verify_token", [""])[0]
         if (q.get("hub.mode", [""])[0] == "subscribe"
-                and q.get("hub.verify_token", [""])[0] == config.IG_VERIFY_TOKEN):
+                and config.IG_VERIFY_TOKEN
+                and hmac.compare_digest(tok_in, config.IG_VERIFY_TOKEN)):
             logger.info("ig webhook: verified by Meta")
             return self._plain(200, q.get("hub.challenge", [""])[0].encode())
         logger.warning("ig webhook: verification rejected (token mismatch)")
@@ -71,6 +76,11 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return self._plain(400)
+        if n < 0:
+            return self._plain(400)
+        if n > MAX_WEBHOOK_BYTES:
+            logger.warning(f"ig webhook: rejected oversized payload ({n} bytes)")
+            return self._plain(413)
         raw = self.rfile.read(n) if n > 0 else b""
 
         if not _valid_signature(raw, self.headers.get("X-Hub-Signature-256")):
@@ -109,8 +119,9 @@ def start():
         return _server
     if not config.IG_WEBHOOK_PORT:
         return None
+    from . import ig_token
     missing = [n for n, v in (("IG_APP_SECRET", config.IG_APP_SECRET),
-                              ("IG_PAGE_TOKEN", config.IG_PAGE_TOKEN),
+                              ("IG_PAGE_TOKEN (/igtoken)", ig_token.token()),
                               ("IG_ACCOUNT_ID", config.IG_ACCOUNT_ID),
                               ("IG_VERIFY_TOKEN", config.IG_VERIFY_TOKEN)) if not v]
     if missing:

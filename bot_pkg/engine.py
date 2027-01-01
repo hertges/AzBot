@@ -10,7 +10,7 @@ logger = log.get(__name__)
 CancelledError = state.CancelledError
 
 # Percentage optional: aria2c omits "(NN%)" during magnet-metadata fetch.
-ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?(?:.*?DL:([\d.]+\w+))?")
+ARIA2_PROGRESS_RE = re.compile(r"\[#\w+\s+([\d.]+\w+)/([\d.]+\w+)(?:\((\d+)%\))?.*?DL:([\d.]+\w+)")
 
 _ARIA2_UNITS = {"B": 1, "KIB": 1024, "MIB": 1024 ** 2, "GIB": 1024 ** 3,
                 "TIB": 1024 ** 4, "KB": 1000, "MB": 1000 ** 2,
@@ -64,35 +64,14 @@ class _YdlLogger:
         logger.debug(f"yt-dlp: {msg}")
 
     def warning(self, msg, *a, **k):
-        low = str(msg).lower()
-        if any(k in low for k in (
-            "cookie", "bot", "sign in", "po token", "pot", "sabr",
-            "ejs", "deno", "node", "javascript", "js runtime",
-            "403", "429", "cloudflare", "challenge", "captcha",
-        )):
+        if "cookie" in str(msg).lower():
             logger.warning(f"yt-dlp: {msg}")
 
     def error(self, msg, *a, **k):
         logger.error(f"yt-dlp: {msg}")
 
 
-def _is_youtube_url(url):
-    low = (url or "").lower()
-    return any(h in low for h in ("youtube.com", "youtu.be", "music.youtube.com"))
-
-
-def _detect_js_runtimes():
-    """Detect installed JS runtimes yt-dlp uses to solve YouTube EJS challenges."""
-    found = {}
-    for rt in ("deno", "node", "bun", "qjs"):
-        p = shutil.which(rt)
-        if p:
-            found[rt] = {"path": p}
-    return found
-
-
-def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None,
-                   url="", extra_headers=None, player_clients=None):
+def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None):
     opts = {
         "quiet": True, "no_warnings": False, "noprogress": True,
         "logger": _YdlLogger(),
@@ -127,7 +106,7 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None,
         # (~1MB each) and this is the main DASH-stream download speed
         # lever. The old 4 was an OOM-era revert; every real OOM source
         # (Drive chunk buffers, ungated ffmpeg) is individually gated now.
-        "concurrent_fragment_downloads": config.YT_CONCURRENT_FRAGMENTS,
+        "concurrent_fragment_downloads": 3,
         # WZML-X-style fast, bounded retry sleeps instead of yt-dlp's
         # exponential backoff (which looks exactly like "stuck").
         "retry_sleep_functions": {
@@ -154,34 +133,6 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None,
     # downloads don't need it; Cloudflare-fronted API pages do). The IG
     # gallery-dl→yt-dlp fallback passes impersonate="chrome". Also picks up
     # IG_PROXY for that same IG-only path. Requires curl-cffi installed.
-    # JS runtime & EJS remote challenge solver (needed by modern yt-dlp for YouTube)
-    _js_rts = _detect_js_runtimes()
-    if _js_rts:
-        opts.setdefault("js_runtimes", _js_rts)
-        opts.setdefault("remote_components", ["ejs:github"])
-
-    # Proxy resolution: IG_PROXY / YT_PROXY / PROXY_URL
-    from . import net_helpers as _nh
-    _px = _nh.proxy_for(url, tool="yt")
-    if _px and "proxy" not in opts:
-        opts["proxy"] = _px
-
-    # YouTube extractor args: optional PO-token server + fallback player_client
-    _ext_args = dict(opts.get("extractor_args") or {})
-    if config.YT_POT_SERVER:
-        _ext_args.setdefault("youtubepot-bgutilhttp", {})["base_url"] = [config.YT_POT_SERVER]
-    if player_clients:
-        _yt_ea = dict(_ext_args.get("youtube") or {})
-        _yt_ea["player_client"] = list(player_clients)
-        _ext_args["youtube"] = _yt_ea
-    if _ext_args:
-        opts["extractor_args"] = _ext_args
-
-    if extra_headers:
-        hdrs = dict(opts.get("http_headers") or {})
-        hdrs.update(extra_headers)
-        opts["http_headers"] = hdrs
-
     if impersonate:
         if _curl_cffi_available():
             try:
@@ -191,6 +142,21 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None,
                 opts["impersonate"] = impersonate
         else:
             logger.debug("impersonation requested but curl-cffi missing — continuing without")
+        try:
+            from . import proxy_mgr
+            _px = proxy_mgr.get_proxy("ig")
+        except Exception:
+            _px = os.environ.get("IG_PROXY", "").strip() or None
+        if _px:
+            opts["proxy"] = _px
+    if not opts.get("proxy"):
+        try:
+            from . import proxy_mgr
+            _ypx = proxy_mgr.get_proxy("ytdl")
+            if _ypx:
+                opts["proxy"] = _ypx
+        except Exception:
+            pass
     # Soft-subtitle embedding (per-chat toggle via /settings → 💬 Subtitles).
     # yt-dlp writes subtitles and FFmpegEmbedSubtitle muxes them into the
     # merged .mp4 as a soft track — Telegram then shows the CC button.
@@ -204,66 +170,26 @@ def _ydl_base_opts(chat_id, outtmpl, impersonate=None, cookie_path=None,
     return opts
 
 def probe(url, chat_id, use_cookies=True):
-    """Lightweight metadata-only probe with anti-bot client fallback,
-    curl-cffi impersonation, and FlareSolverr challenge retry."""
-    from . import net_helpers as _nh
+    """Lightweight metadata-only probe, no download (MLTB style + auto 403 impersonation)."""
     with state.temp_cookie_file(chat_id, use_cookies=use_cookies, url=url) as ck_path:
-        def _run_probe(impersonate=None, cookie=ck_path, headers=None, clients=None):
-            opts = _ydl_base_opts(
-                chat_id, "%(id)s.%(ext)s",
-                impersonate=impersonate, cookie_path=cookie,
-                url=url, extra_headers=headers, player_clients=clients,
-            )
-            opts.pop("format", None)
-            opts["skip_download"] = True
-            opts["ignore_no_formats_error"] = True
+        opts = _ydl_base_opts(chat_id, "%(id)s.%(ext)s", cookie_path=ck_path)
+        opts.pop("format", None)
+        opts["skip_download"] = True
+        opts["ignore_no_formats_error"] = True
+        try:
             with YoutubeDL(opts) as ydl:
                 return ydl.extract_info(url, download=False)
-
-        try:
-            return _run_probe()
         except Exception as e:
             low = str(e).lower()
-            # 1. YouTube anti-bot / PO-token / client-wall fallback
-            if _is_youtube_url(url) and any(k in low for k in (
-                "sign in to confirm", "not a bot", "cookies are no longer valid",
-                "po token", "429", "403", "no video formats", "format is not available",
-            )):
-                alt_clients = ["tv", "web_creator", "mweb"] if ck_path else ["android_vr", "tv_embedded", "ios", "mweb"]
-                logger.info(f"yt-dlp YouTube probe fallback (clients={alt_clients}, cookies={bool(ck_path)})")
-                try:
-                    return _run_probe(cookie=ck_path, clients=alt_clients)
-                except Exception:
-                    if ck_path:
-                        # Last chance: cookie-less mobile/VR clients
-                        try:
-                            return _run_probe(cookie=None, clients=["android_vr", "tv_embedded", "ios"])
-                        except Exception:
-                            pass
-                    raise
-
-            # 2. Cloudflare / 403 TLS impersonation fallback
-            if _curl_cffi_available() and any(k in low for k in ("403", "cloudflare", "challenge", "impersonat")):
+            if _curl_cffi_available() and ("403" in low or "cloudflare" in low or "impersonat" in low):
                 logger.info(f"yt-dlp probe 403/CF — retrying with chrome impersonation: {url}")
-                try:
-                    return _run_probe(impersonate="chrome")
-                except Exception as e2:
-                    low = str(e2).lower()
-                    e = e2
-
-            # 3. FlareSolverr CAPTCHA/Cloudflare solver fallback
-            if _nh.flaresolverr_enabled() and any(k in low for k in ("403", "cloudflare", "challenge", "turnstile", "captcha", "ddos")):
-                cf_ck, cf_ua = _nh.solve_challenge(url, existing_cookie_file=ck_path)
-                if cf_ck:
-                    try:
-                        hdrs = {"User-Agent": cf_ua} if cf_ua else None
-                        return _run_probe(cookie=cf_ck, headers=hdrs)
-                    finally:
-                        try:
-                            os.remove(cf_ck)
-                        except OSError:
-                            pass
-            raise e
+                opts2 = _ydl_base_opts(chat_id, "%(id)s.%(ext)s", impersonate="chrome", cookie_path=ck_path)
+                opts2.pop("format", None)
+                opts2["skip_download"] = True
+                opts2["ignore_no_formats_error"] = True
+                with YoutubeDL(opts2) as ydl2:
+                    return ydl2.extract_info(url, download=False)
+            raise
 
 # ── WZML-X-style format listing ──────────────────────────────────────────
 # WZML-X never guesses resolution buckets: it extracts the REAL format table
@@ -317,9 +243,8 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
                     return e, True
         return info, False
 
-    used_cookies = bool(state.resolve_cookie_path(chat_id, url=url))
     try:
-        info, is_playlist = _extract(use_cookies=True)
+        info, is_playlist = _extract()
     except Exception:
         # A cookie profile can pin yt-dlp to a client whose extraction
         # fails outright (no usable formats). One cookie-less retry
@@ -330,7 +255,6 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
             raise
         logger.info("probe failed with active cookie — re-probing without cookies")
         info, is_playlist = _extract(use_cookies=False)
-        used_cookies = False
 
     def build(info):
         formats = [f for f in (info.get("formats") or [])
@@ -407,20 +331,15 @@ def probe_qualities(url, chat_id, allow_retry_without_cookies=True):
                   if "p" in o["label"] and "🎵" not in o["label"]
                   and o["label"].split("p", 1)[0].isdigit()]
             if h2 and max(h2) > (max(heights) if heights else 0):
-                for _o in options2:
-                    _o["use_cookies"] = False
                 return info2.get("title", info.get("title", "video")), options2, is_playlist
         except Exception as e:
             logger.warning(f"cookie-less re-probe failed: {e}")
 
-    for _o in options:
-        _o["use_cookies"] = used_cookies
     return info.get("title", "video"), options, is_playlist
 
 
 def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=None,
-             on_entry_done=None, progress_prefix_fn=None, impersonate=None,
-             use_cookies=True):
+             on_entry_done=None, progress_prefix_fn=None, impersonate=None):
     """Downloads url via yt-dlp into dest_dir, editing the status message
     with progress. format_selector overrides the default "best" pick —
     used by the /yt-family quality picker. Pass "audio" for an
@@ -447,8 +366,8 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
     # extraction (both re-read it from byte 0 — a real file, never a
     # StringIO that yt-dlp's write-back would mangle for the second run).
     _ck_stack = contextlib.ExitStack()
-    _ck = _ck_stack.enter_context(state.temp_cookie_file(chat_id, use_cookies=use_cookies, url=url))
-    opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate, cookie_path=_ck, url=url)
+    _ck = _ck_stack.enter_context(state.temp_cookie_file(chat_id, url=url))
+    opts = _ydl_base_opts(chat_id, outtmpl, impersonate=impersonate, cookie_path=_ck)
 
     if format_selector == "audio":
         opts["format"] = "ba/b"
@@ -569,46 +488,8 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
         except CancelledError:
             raise
         except Exception as e:
-            from . import net_helpers as _nh
             low = str(e).lower()
-            recovered = False
-
-            # 1. YouTube anti-bot / rotated-cookie / format-unavailable cascade
-            if _is_youtube_url(url) and any(k in low for k in (
-                "sign in to confirm", "not a bot", "cookies are no longer valid",
-                "format is not available", "po token", "403", "429",
-            )):
-                attempts = []
-                if opts.get("cookiefile"):
-                    attempts.append(("tv/mweb with cookies", True, ["tv", "web_creator", "mweb"]))
-                    attempts.append(("android_vr/ios without cookies", False, ["android_vr", "tv_embedded", "ios", "mweb"]))
-                else:
-                    attempts.append(("android_vr/ios clients", False, ["android_vr", "tv_embedded", "ios", "mweb"]))
-                for desc, keep_ck, clients in attempts:
-                    try:
-                        logger.warning(f"[{task_id}] YouTube retry ({desc})")
-                        retry_opts = dict(opts)
-                        if not keep_ck:
-                            retry_opts.pop("cookiefile", None)
-                        ea = dict(retry_opts.get("extractor_args") or {})
-                        yt_ea = dict(ea.get("youtube") or {})
-                        yt_ea["player_client"] = clients
-                        ea["youtube"] = yt_ea
-                        retry_opts["extractor_args"] = ea
-                        if not format_selector:
-                            retry_opts["format"] = "bv*+ba/b"
-                        with YoutubeDL(retry_opts) as ydl:
-                            info = ydl.extract_info(url, download=True)
-                        recovered = True
-                        break
-                    except CancelledError:
-                        raise
-                    except Exception as re_e:
-                        e = re_e
-                        low = str(re_e).lower()
-
-            # 2. Cloudflare / 403 TLS impersonation (curl-cffi)
-            if not recovered and not opts.get("impersonate") and _curl_cffi_available() and (
+            if not opts.get("impersonate") and _curl_cffi_available() and (
                 "403" in low or "cloudflare" in low or "challenge" in low or "impersonat" in low
             ):
                 logger.warning(f"[{task_id}] yt-dlp 403/CF — retrying with chrome TLS impersonation")
@@ -617,55 +498,17 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
                     opts["impersonate"] = ImpersonateTarget.from_str("chrome")
                 except Exception:
                     opts["impersonate"] = "chrome"
-                try:
-                    with YoutubeDL(opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
-                    recovered = True
-                except CancelledError:
-                    raise
-                except Exception as e2:
-                    e = e2
-                    low = str(e2).lower()
-
-            # 3. FlareSolverr CAPTCHA/Cloudflare solver retry
-            if not recovered and _nh.flaresolverr_enabled() and any(
-                k in low for k in ("403", "cloudflare", "challenge", "turnstile", "captcha", "ddos")
-            ):
-                cf_ck, cf_ua = _nh.solve_challenge(url, existing_cookie_file=opts.get("cookiefile"))
-                if cf_ck:
-                    try:
-                        logger.warning(f"[{task_id}] yt-dlp retrying with FlareSolverr cookies")
-                        cf_opts = dict(opts)
-                        cf_opts["cookiefile"] = cf_ck
-                        if cf_ua:
-                            hdrs = dict(cf_opts.get("http_headers") or {})
-                            hdrs["User-Agent"] = cf_ua
-                            cf_opts["http_headers"] = hdrs
-                        with YoutubeDL(cf_opts) as ydl:
-                            info = ydl.extract_info(url, download=True)
-                        recovered = True
-                    except CancelledError:
-                        raise
-                    except Exception as e3:
-                        e = e3
-                    finally:
-                        try:
-                            os.remove(cf_ck)
-                        except OSError:
-                            pass
-
-            # 4. Generic cookie-less retry on format unavailable
-            if not recovered and opts.get("cookiefile") and "format is not available" in str(e).lower():
+                with YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            elif opts.get("cookiefile") and "format is not available" in low:
                 logger.warning(f"[{task_id}] format unavailable with cookie — retrying without cookies")
                 opts.pop("cookiefile", None)
                 if not format_selector:
                     opts["format"] = "bv*+ba/best"
                 with YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=True)
-                recovered = True
-
-            if not recovered:
-                raise e
+            else:
+                raise
     except CancelledError:
         logger.info(f"[{task_id}] yt-dlp download cancelled")
         raise
@@ -673,13 +516,11 @@ def download(url, chat_id, msg_id, task_id, client, dest_dir, format_selector=No
         logger.warning(f"[{task_id}] yt-dlp download failed — {e}")
         err_s = str(e)
         low = err_s.lower()
-        if "sign in to confirm" in low or "cookies are no longer valid" in low or "not a bot" in low:
-            _rts = list(_detect_js_runtimes().keys())
-            rt_note = "" if _rts else " Also: no JS runtime (deno/node) detected on server — restart or install deno."
+        if "sign in to confirm" in low or "cookies are no longer valid" in low:
             err_s = (
-                "YouTube rejected the session (bot check / expired or rotated cookies). "
-                "Export fresh cookies from an Incognito window, close that window immediately, "
-                "and upload with /cookie — or configure YT_PROXY / YT_POT_SERVER in .env." + rt_note
+                "YouTube rejected the session (bot check / expired or browser-rotated cookies). "
+                "Export fresh cookies from an Incognito/Private window, close that window "
+                "immediately so YouTube doesn't rotate them, and upload with /cookie."
             )
         raise DownloadError(err_s)
     finally:
@@ -837,41 +678,19 @@ def _server_name_via_get(url):
 
 
 def download_direct(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
-                    progress_prefix_fn=None, probed_name=None, user_agent=None):
+                    progress_prefix_fn=None, probed_name=None):
     """Direct file link — downloaded via aria2c (16 connections) when available,
-    with automatic requests fallback and FlareSolverr retry on 403/Cloudflare."""
-    from . import net_helpers as _nh
+    with an automatic pure-Python requests streaming fallback when aria2c is
+    not installed on the server. Uses the resolved MLTB cookies.txt directly
+    (read-only) on both aria2c (--load-cookies) and requests (MozillaCookieJar)."""
     cookie_path = state.resolve_cookie_path(chat_id, url=url)
-    try:
-        return _download_direct_inner(
-            url, chat_id, msg_id, task_id, client,
-            dest_dir, label, progress_prefix_fn,
-            cookie_path, probed_name=probed_name, user_agent=user_agent,
-        )
-    except CancelledError:
-        raise
-    except Exception as e:
-        low = str(e).lower()
-        if any(k in low for k in ("403", "code 22", "blocked", "cloudflare", "ddos", "challenge")):
-            cf_ck, cf_ua, _ = _nh.solve_waf_challenge(url, existing_cookie_file=cookie_path)
-            if cf_ck:
-                try:
-                    logger.info(f"[{task_id}] direct download retrying with FlareSolverr cookies")
-                    return _download_direct_inner(
-                        url, chat_id, msg_id, task_id, client,
-                        dest_dir, label, progress_prefix_fn,
-                        cf_ck, probed_name=probed_name, user_agent=cf_ua or user_agent,
-                    )
-                finally:
-                    try:
-                        os.remove(cf_ck)
-                    except OSError:
-                        pass
-        raise
+    return _download_direct_inner(url, chat_id, msg_id, task_id, client,
+                                  dest_dir, label, progress_prefix_fn,
+                                  cookie_path, probed_name=probed_name)
 
 
 def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, label=None,
-                           progress_prefix_fn=None, cookie_path=None, probed_name=None, user_agent=None):
+                           progress_prefix_fn=None, cookie_path=None, probed_name=None):
     os.makedirs(dest_dir, exist_ok=True)
     if probed_name is not None:
         fname, _is_direct = probed_name, True
@@ -896,12 +715,8 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
             except Exception as e:
                 logger.warning(f"[{task_id}] direct-download cookie load failed: {e}")
                 _jar = None
-        from . import net_helpers as _nh
-        _req_hdrs = {"User-Agent": user_agent} if user_agent else None
-        _px = _nh.proxy_for(url)
-        _proxies = {"http": _px, "https": _px} if _px else None
         with requests.get(url, stream=True, timeout=60, allow_redirects=True,
-                          cookies=_jar, headers=_req_hdrs, proxies=_proxies) as r:
+                          cookies=_jar) as r:
             r.raise_for_status()
             if not fname:
                 cd = r.headers.get("content-disposition", "")
@@ -961,14 +776,10 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
     ]
     if cookie_path:
         args += ["--load-cookies", cookie_path]
-    if user_agent:
-        args += ["--user-agent", user_agent]
     if fname:
         args += ["-o", fname]
-    from . import net_helpers as _nh
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             universal_newlines=True, bufsize=1, start_new_session=True,
-                             env=_nh.subprocess_proxy_env(url))
+                             universal_newlines=True, bufsize=1, start_new_session=True)
     state.attach_proc(task_id, proc)
 
     last_edit = 0.0
@@ -991,7 +802,7 @@ def _download_direct_inner(url, chat_id, msg_id, task_id, client, dest_dir, labe
             prefix = progress_prefix_fn() if progress_prefix_fn else ""
             text = ui.transfer_card(
                 "⬇️", "Downloading", fname, done_b, total_b,
-                speed=f"{spd}/s" if spd else None,
+                speed=f"{spd}/s",
                 extra_line=esc(label) if label else None,
                 prefix=prefix or None,
             )

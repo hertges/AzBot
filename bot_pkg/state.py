@@ -436,18 +436,10 @@ def resolve_cookie_path(chat_id=None, user_id=None, url=None):
         except Exception:
             host = ""
         if host:
-            # Domain aliases so cookies exported from sister domains match automatically
+            # Treat youtu.be as youtube.com for cookie matching
             match_hosts = [host]
-            _bare = host[4:] if host.startswith("www.") else host
-            _alias_groups = (
-                ("youtube.com", "youtu.be", "music.youtube.com"),
-                ("simpcity.cr", "simpcity.su"),
-                ("x.com", "twitter.com"),
-                ("bunkr.cr", "bunkr.sk", "bunkr.si", "bunkr.ac", "bunkr.ph", "bunkrr.su", "bunkrr.ru"),
-            )
-            for grp in _alias_groups:
-                if _bare in grp or any(_bare.endswith("." + g) for g in grp):
-                    match_hosts.extend(grp)
+            if host == "youtu.be":
+                match_hosts.append("youtube.com")
             for p in existing:
                 if any(_cookie_file_matches_host(p, h) for h in match_hosts):
                     return p
@@ -503,13 +495,23 @@ def bootstrap_cookies():
             logger.warning(f"cookies: COOKIES_URL fetch failed: {e}")
 
 
+# IP-bound WAF clearance cookies exported from a home PC/phone trigger instant
+# 403 Forbidden when replayed from a different server IP — strip them cleanly
+# while preserving all real authentication/session cookies.
+_IP_BOUND_WAF_COOKIES = {
+    "cf_clearance", "__cf_bm", "__ddg1_", "__ddg2_", "__ddg2",
+    "__ddg5_", "__ddg8_", "__ddg9_", "__ddg10_", "__ddgid_", "__ddgmark_",
+}
+
 def normalize_cookie_text(raw_text):
     """Normalize Netscape or JSON cookies into strict Mozilla/Netscape format.
+    Strips IP-bound WAF clearance cookies that cause 403s on remote servers.
     Returns (netscape_text_or_None, stats_dict)."""
     text = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
     rows = []
     now = int(time.time())
     expired = 0
+    stripped_waf = 0
     domains = set()
 
     if text.startswith("[") or text.startswith("{"):
@@ -520,6 +522,10 @@ def normalize_cookie_text(raw_text):
             if isinstance(data, list):
                 for c in data:
                     if not isinstance(c, dict) or not c.get("domain") or not c.get("name"):
+                        continue
+                    cname_s = str(c["name"]).strip()
+                    if cname_s.lower() in _IP_BOUND_WAF_COOKIES:
+                        stripped_waf += 1
                         continue
                     dom = str(c["domain"]).strip()
                     inc_sub = "TRUE" if dom.startswith(".") else "FALSE"
@@ -553,6 +559,9 @@ def normalize_cookie_text(raw_text):
             if len(parts) < 7:
                 continue
             dom, inc_sub, path, sec, exp_s, name = parts[:6]
+            if name.strip().lower() in _IP_BOUND_WAF_COOKIES:
+                stripped_waf += 1
+                continue
             val = "\t".join(parts[6:])
             dom = dom.strip()
             inc_sub = "TRUE" if inc_sub.strip().upper() == "TRUE" else "FALSE"
@@ -567,7 +576,7 @@ def normalize_cookie_text(raw_text):
             prefix = "#HttpOnly_" if http_only else ""
             rows.append(f"{prefix}{dom}\t{inc_sub}\t{path}\t{sec}\t{exp}\t{name}\t{val}")
 
-    stats = {"count": len(rows), "expired": expired, "domains": sorted(domains)}
+    stats = {"count": len(rows), "expired": expired, "stripped_waf": stripped_waf, "domains": sorted(domains)}
     if not rows:
         return None, stats
     return "# Netscape HTTP Cookie File\n" + "\n".join(rows) + "\n", stats
@@ -594,47 +603,8 @@ def normalize_cookie_file(path):
     return True, stats
 
 
-def has_cookies(chat_id, user_id=None):
-    return bool(resolve_cookie_path(chat_id=chat_id, user_id=user_id))
-
-def cookie_health(path, host=None):
-    """Inspect a Netscape cookie file for total/expired entries (optionally filtered
-    to `host`). Returns {"total": int, "expired": int, "valid": int}."""
-    res = {"total": 0, "expired": 0, "valid": 0}
-    if not path or not os.path.isfile(path):
-        return res
-    h = (host or "").lower().lstrip(".")
-    if h.startswith("www."):
-        h = h[4:]
-    now = int(time.time())
-    try:
-        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                if line.startswith("#HttpOnly_"):
-                    line = line[len("#HttpOnly_"):]
-                elif line.startswith("#"):
-                    continue
-                parts = line.split("\t")
-                if len(parts) < 7:
-                    continue
-                dom = parts[0].strip().lower().lstrip(".")
-                if h and not (h == dom or h.endswith("." + dom) or dom.endswith("." + h)):
-                    continue
-                res["total"] += 1
-                try:
-                    exp = int(float(parts[4].strip() or 0))
-                except ValueError:
-                    exp = 0
-                if exp and exp < now:
-                    res["expired"] += 1
-                else:
-                    res["valid"] += 1
-    except OSError:
-        pass
-    return res
+def has_cookies(chat_id, user_id=None, url=None):
+    return bool(resolve_cookie_path(chat_id=chat_id, user_id=user_id, url=url))
 
 
 @contextlib.contextmanager
@@ -741,10 +711,9 @@ _unzip_multi = {}
 _unzip_multi_lock = threading.Lock()
 UNZIP_MULTI_TTL = 1800
 
-def set_unzip_multi(chat_id, dest, folder, status_id, password=None):
+def set_unzip_multi(chat_id, dest, folder, status_id):
     with _unzip_multi_lock:
         _unzip_multi[chat_id] = {"dest": dest, "folder": folder,
-                                  "password": password,
                                   "sources": [], "bytes": 0,
                                   "status_id": status_id, "ts": time.time()}
 
@@ -898,31 +867,18 @@ def pop_quality_session(token):
     return _quality_sessions.pop(token, None)
 
 class QualityExtra:
-    """Global flags & auth metadata attached to a picker session."""
+    """Rename/folder tags attached to a picker session (kept separate so
+    the session dict shape stays stable)."""
     _extra = {}
 
     @classmethod
-    def save(cls, token, rename=None, folder=None, unzip=False, password=None,
-             split_bytes=None, use_cookies=True):
-        cls._extra[token] = {
-            "rename": rename, "folder": folder, "unzip": bool(unzip),
-            "password": password, "split_bytes": split_bytes,
-            "use_cookies": bool(use_cookies),
-        }
-
-    @classmethod
-    def peek(cls, token):
-        return cls._extra.get(token, {
-            "rename": None, "folder": None, "unzip": False,
-            "password": None, "split_bytes": None, "use_cookies": True,
-        })
+    def save(cls, token, rename=None, folder=None):
+        if rename or folder:
+            cls._extra[token] = {"rename": rename, "folder": folder}
 
     @classmethod
     def take(cls, token):
-        return cls._extra.pop(token, {
-            "rename": None, "folder": None, "unzip": False,
-            "password": None, "split_bytes": None, "use_cookies": True,
-        })
+        return cls._extra.pop(token, {"rename": None, "folder": None})
 
 # Retry tokens for failed quality probes ("🔄 Retry" button)
 _retry_tokens = {}
@@ -986,7 +942,8 @@ class PickerPending:
 _ig_picker_sessions = {}
 IG_PICKER_TTL = 600
 
-def new_ig_picker_session(username, dest, default_selected=("stories",)):
+def new_ig_picker_session(username, dest, default_selected=("stories",),
+                          folder=None, extra_args=None, zip_output=False):
     now = time.time()
     if len(_ig_picker_sessions) > 100:
         for k in [k for k, v in _ig_picker_sessions.items() if now - v["ts"] > IG_PICKER_TTL]:
@@ -994,6 +951,8 @@ def new_ig_picker_session(username, dest, default_selected=("stories",)):
     token = uuid.uuid4().hex[:10]
     _ig_picker_sessions[token] = {
         "username": username, "dest": dest,
+        "folder": folder, "extra_args": list(extra_args) if extra_args else None,
+        "zip_output": bool(zip_output),
         "selected": set(default_selected), "ts": now,
     }
     return token

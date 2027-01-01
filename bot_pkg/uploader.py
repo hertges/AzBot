@@ -3,7 +3,7 @@ import os, time, shutil, re
 from pyrogram.errors import FloodWait
 from pyrogram.enums import ParseMode
 
-from . import config, state, log, ui
+from . import config, state, log
 from .utils import fmtsz, fmt_time, smooth_speed, throttled_edit, iter_split_parts, cancel_kb, progress_line, file_md5, zip_tail_ok
 
 logger = log.get(__name__)
@@ -28,35 +28,29 @@ def _is_animated_webp(fpath):
     except OSError:
         return False
 
-def _progress_cb(client, chat_id, msg_id, label, task_id=None, filename=None):
+def _progress_cb(client, chat_id, msg_id, label, task_id=None):
     samples = []
     last_edit = [0.0]
+    # label may be a plain string OR a callable(current, total) -> text.
+    # The dispatcher passes a callable that renders the UNIFIED view
+    # (folder header + upload line + any concurrent download line) so
+    # both sides of an overlap stay visible in one coherent message.
     def cb(current, total):
         if task_id and state.is_cancelled(task_id):
             raise CancelledError("upload cancelled by user")
         now = time.time()
-        if now - last_edit[0] < 1.8 and current != total:
+        if now - last_edit[0] < 1.5 and current != total:
             return
         last_edit[0] = now
         samples.append((current, now))
         if len(samples) > 6:
             samples.pop(0)
-        spd = smooth_speed(samples)
         if callable(label):
             text = label(current, total)
         else:
-            eta = None
-            if total and total > current > 0 and len(samples) >= 2:
-                dt = samples[-1][1] - samples[0][1]
-                db = samples[-1][0] - samples[0][0]
-                if dt > 0 and db > 0:
-                    eta = fmt_time(int((total - current) / (db / dt)))
-            text = ui.transfer_card(
-                "☁️", "Uploading to Telegram", filename or "",
-                current, total or 0,
-                speed=spd if spd != "…" else None,
-                eta=eta,
-            )
+            text = (f"{label}\n"
+                    f"{progress_line('☁️', current, total)}\n"
+                    f"⚡ {smooth_speed(samples)}")
         markup = cancel_kb(task_id) if task_id else None
         throttled_edit(client, chat_id, msg_id, text, markup=markup, force=(current == total))
     return cb
@@ -166,7 +160,7 @@ def _send_one(client, chat_id, fpath, msg_id, caption=None, reply_to=None, task_
         chat_id=chat_id,
         caption=cap,
         parse_mode=ParseMode.DISABLED,  # captions are arbitrary file names, not markdown
-        progress=_progress_cb(client, chat_id, msg_id, lbl, task_id=task_id, filename=os.path.basename(fpath)),
+        progress=_progress_cb(client, chat_id, msg_id, lbl, task_id=task_id),
         reply_to_message_id=reply_to,
     )
     # WZML-X passes the media's real duration/dimensions to Telegram so the
@@ -246,7 +240,7 @@ def _send_one(client, chat_id, fpath, msg_id, caption=None, reply_to=None, task_
                         task_id=task_id,
                         cancel_check=(lambda: bool(task_id and state.is_cancelled(task_id))),
                         progress_cb=_progress_cb(client, chat_id, msg_id,
-                                                 lbl, task_id=task_id, filename=os.path.basename(fpath)),
+                                                 lbl, task_id=task_id),
                     )
                     logger.info(f"uploaded to Telegram (striped): {fpath} "
                                 f"({fmtsz(os.path.getsize(fpath))}) -> chat {chat_id}")

@@ -70,10 +70,9 @@ def get_access_token(account=None, force_refresh=False):
     return tok
 
 
-def copy_file(file_id, rename=None, folder=None, chat_id=None, account=None,
-              orig_name=None, parent_id=None):
+def copy_file(file_id, rename=None, folder=None, chat_id=None, account=None, orig_name=None):
     """Server-side Drive-to-Drive copy (0 bytes local bandwidth/disk,
-    finishes in <1s). Returns {"id", "link", "name", "size", "public"} or None."""
+    finishes in <1s). Returns {"id", "link", "name", "public"} or None."""
     acct = account or state.get_drive_account(chat_id)
     srv = get_service(acct)
     if not srv:
@@ -86,9 +85,7 @@ def copy_file(file_id, rename=None, folder=None, chat_id=None, account=None,
         if ext and not rn.lower().endswith(ext.lower()):
             rn += ext
         meta["name"] = rn
-    if parent_id:
-        meta["parents"] = [parent_id]
-    elif folder:
+    if folder:
         pid = ensure_folder(folder, chat_id=chat_id, account=acct)
         if pid:
             meta["parents"] = [pid]
@@ -110,151 +107,6 @@ def copy_file(file_id, rename=None, folder=None, chat_id=None, account=None,
         "link": link,
         "public": is_public(resp),
     }
-
-
-def _find_or_create_child_folder(srv, name, parent_id):
-    """Find or create a single child folder inside parent_id (thread-safe)."""
-    with _api_lock:
-        safe = escape_q(name)
-        q = (f"name = '{safe}' and mimeType = 'application/vnd.google-apps.folder' "
-             f"and '{parent_id}' in parents and trashed = false")
-        res = srv.files().list(
-            q=q, fields="files(id, webViewLink)", pageSize=1,
-            supportsAllDrives=True, includeItemsFromAllDrives=True,
-        ).execute()
-        files = res.get("files", [])
-        if files:
-            fid = files[0]["id"]
-            link = files[0].get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
-            return fid, link
-        meta = {"name": name, "mimeType": "application/vnd.google-apps.folder",
-                "parents": [parent_id]}
-        resp = srv.files().create(
-            body=meta, fields="id, webViewLink", supportsAllDrives=True,
-        ).execute()
-        fid = resp["id"]
-        link = resp.get("webViewLink") or f"https://drive.google.com/drive/folders/{fid}"
-        return fid, link
-
-
-def copy_folder_recursive(src_folder_id, src_folder_name=None, folder=None,
-                          rename=None, chat_id=None, account=None,
-                          src_account=None, task_id=None, progress_cb=None,
-                          fallback_dir=None):
-    """Recursively mirror a Google Drive folder preserving its EXACT subfolder
-    hierarchy in the destination Drive.
-
-    Uses server-side files().copy per file (0 bytes local transfer, <1s/file),
-    and seamlessly falls back to download_file_content + upload_file_full into
-    the exact destination subfolder if Google refuses server-side copy for an
-    individual file (e.g. restricted cross-account share or Google-native export).
-
-    Returns {"id", "name", "link", "copied", "folders", "bytes", "errors"}."""
-    dest_acct = account or state.get_drive_account(chat_id)
-    read_acct = src_account or dest_acct
-    srv = get_service(dest_acct)
-    if not srv:
-        raise RuntimeError("Destination Google Drive account is not configured")
-
-    root_parent = _root_id(chat_id)
-    if folder:
-        pid = ensure_folder(folder, chat_id=chat_id, account=dest_acct)
-        if pid:
-            root_parent = pid
-
-    top_name = (rename or src_folder_name or "folder").strip() or "folder"
-    dest_root_id, dest_root_link = _find_or_create_child_folder(srv, top_name, root_parent)
-
-    stats = {
-        "id": dest_root_id,
-        "name": top_name,
-        "link": dest_root_link,
-        "copied": 0,
-        "folders": 1,
-        "bytes": 0,
-        "errors": [],
-    }
-    FOLDER_MIME = "application/vnd.google-apps.folder"
-    SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
-
-    def _walk(src_fid, dst_fid, rel_prefix="", depth=0):
-        if depth > 16:
-            return
-        if task_id and state.is_cancelled(task_id):
-            raise CancelledError("folder mirror cancelled by user")
-        children = list_folder_any(src_fid, account=read_acct)
-        for item in children:
-            if task_id and state.is_cancelled(task_id):
-                raise CancelledError("folder mirror cancelled by user")
-            itype = item.get("mimeType") or ""
-            iname = (item.get("name") or item.get("id") or "item").strip()
-            iid = item["id"]
-            if itype == SHORTCUT_MIME:
-                continue
-            if itype == FOLDER_MIME:
-                sub_dst_id, _ = _find_or_create_child_folder(srv, iname, dst_fid)
-                stats["folders"] += 1
-                sub_rel = f"{rel_prefix}/{iname}" if rel_prefix else iname
-                _walk(iid, sub_dst_id, sub_rel, depth + 1)
-            else:
-                fsize = int(item.get("size") or 0)
-                try:
-                    cinfo = copy_file(
-                        iid, parent_id=dst_fid, chat_id=chat_id,
-                        account=dest_acct, orig_name=iname,
-                    )
-                    stats["copied"] += 1
-                    stats["bytes"] += int((cinfo or {}).get("size") or fsize)
-                    if progress_cb:
-                        progress_cb(stats["copied"], stats["bytes"], iname)
-                except CancelledError:
-                    raise
-                except Exception as ce:
-                    # Fallback: download locally and upload into exact dst_fid
-                    if fallback_dir:
-                        logger.info(
-                            f"[{task_id}] server-side copy failed for {iname} ({ce}) "
-                            f"— falling back to download+upload"
-                        )
-                        from .utils import safe_filename
-                        os.makedirs(fallback_dir, exist_ok=True)
-                        tmp_fp = os.path.join(fallback_dir, safe_filename(iname, iid))
-                        try:
-                            actual_fp = download_file_content(
-                                iid, tmp_fp, task_id=task_id,
-                                mime_type=itype, account=read_acct,
-                            )
-                            uinfo = upload_file_full(
-                                actual_fp, task_id=task_id, chat_id=chat_id,
-                                account=dest_acct, parent_id=dst_fid,
-                            )
-                            if uinfo:
-                                stats["copied"] += 1
-                                stats["bytes"] += os.path.getsize(actual_fp)
-                                if progress_cb:
-                                    progress_cb(stats["copied"], stats["bytes"], os.path.basename(actual_fp))
-                            else:
-                                stats["errors"].append(f"{iname}: upload returned nothing")
-                        except CancelledError:
-                            raise
-                        except Exception as fe:
-                            stats["errors"].append(f"{iname}: {fe}")
-                        finally:
-                            for _p in (tmp_fp, locals().get("actual_fp")):
-                                try:
-                                    if _p and os.path.exists(_p):
-                                        os.remove(_p)
-                                except OSError:
-                                    pass
-                    else:
-                        stats["errors"].append(f"{iname}: {ce}")
-
-    _walk(src_folder_id, dest_root_id)
-    logger.info(
-        f"Drive[{dest_acct}] folder mirror done — {src_folder_id} -> {dest_root_link} "
-        f"({stats['copied']} files, {stats['folders']} folders, {len(stats['errors'])} errors)"
-    )
-    return stats
 
 
 def get_service(account=None):
@@ -452,16 +304,16 @@ _UPLOAD_SEMA = threading.Semaphore(max(1, config.DRIVE_UPLOAD_CONCURRENCY))
 
 
 def upload_file(fpath, progress_cb=None, task_id=None, rename=None, folder=None,
-                chat_id=None, account=None, make_public=False, parent_id=None):
+                chat_id=None, account=None, make_public=False):
     """Uploads fpath; returns webViewLink or None (see upload_file_full)."""
     info = upload_file_full(fpath, progress_cb=progress_cb, task_id=task_id,
                             rename=rename, folder=folder, chat_id=chat_id,
-                            account=account, make_public=make_public, parent_id=parent_id)
+                            account=account, make_public=make_public)
     return info["link"] if info else None
 
 
 def upload_file_full(fpath, progress_cb=None, task_id=None, rename=None,
-                     folder=None, chat_id=None, account=None, make_public=False, parent_id=None):
+                     folder=None, chat_id=None, account=None, make_public=False):
     """Serialized wrapper: DRIVE_UPLOAD_CONCURRENCY uploads at a time, with
     automatic retries on transport-level failures (httplib2's
     'Redirected but the response is missing a Location: header' glitch,
@@ -485,7 +337,7 @@ def upload_file_full(fpath, progress_cb=None, task_id=None, rename=None,
             with _UPLOAD_SEMA:
                 return _upload_file_full_impl(fpath, progress_cb=progress_cb, task_id=task_id,
                                               rename=rename, folder=folder, chat_id=chat_id,
-                                              account=account, make_public=make_public, parent_id=parent_id)
+                                              account=account, make_public=make_public)
         except (BrokenPipeError, ConnectionError, TimeoutError, OSError,
                 _h2.HttpLib2Error) as e:
             last = e
@@ -503,7 +355,7 @@ def upload_file_full(fpath, progress_cb=None, task_id=None, rename=None,
 # result card. A link-only file shouldn't be world-readable just because it
 # exists.
 def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
-                           folder=None, chat_id=None, account=None, make_public=False, parent_id=None):
+                           folder=None, chat_id=None, account=None, make_public=False):
     """Uploads fpath to the chat's chosen Drive account.
 
     rename  — final file NAME; extension is preserved from fpath unless the
@@ -535,9 +387,7 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
         name = base
 
     meta = {"name": name}
-    if parent_id:
-        meta["parents"] = [parent_id]
-    elif folder:
+    if folder:
         pid = ensure_folder(folder, chat_id=chat_id, account=acct)
         if pid:
             meta["parents"] = [pid]
@@ -586,9 +436,8 @@ def _upload_file_full_impl(fpath, progress_cb=None, task_id=None, rename=None,
     _pub_ok = False
     if make_public:
         try:
-            with _api_lock:
-                srv.permissions().create(fileId=response["id"],
-                                         body={"role": "reader", "type": "anyone"}).execute()
+            srv.permissions().create(fileId=response["id"],
+                                     body={"role": "reader", "type": "anyone"}).execute()
             _pub_ok = True
         except Exception as e:
             logger.warning(f"Drive permission set failed for {response.get('id')}: {e}")
@@ -751,11 +600,10 @@ def get_file_any(file_id, account=None):
         if not srv:
             continue
         try:
-            with _api_lock:
-                info = srv.files().get(
-                    fileId=file_id, fields="id, name, size, webViewLink, mimeType",
-                    supportsAllDrives=True,
-                ).execute()
+            info = srv.files().get(
+                fileId=file_id, fields="id, name, size, webViewLink, mimeType",
+                supportsAllDrives=True,
+            ).execute()
             if isinstance(info, dict):
                 info["_account"] = acct
             return info
@@ -766,23 +614,22 @@ def get_file_any(file_id, account=None):
 def list_folder_any(folder_id, max_total=20000, account=None):
     """Like list_folder_full, but for a shared folder that isn't ours."""
     def once():
-        with _api_lock:
-            srv = get_service(account)
-            if not srv:
-                return []
-            q = f"'{folder_id}' in parents and trashed = false"
-            files, page_token = [], None
-            while True:
-                res = srv.files().list(
-                    q=q, fields="nextPageToken, files(id, name, mimeType, size, webViewLink)",
-                    pageSize=200, orderBy="folder,name_natural", pageToken=page_token,
-                    supportsAllDrives=True, includeItemsFromAllDrives=True,
-                ).execute()
-                files.extend(res.get("files", []))
-                page_token = res.get("nextPageToken")
-                if not page_token or len(files) >= max_total:
-                    break
-            return files[:max_total]
+        srv = get_service(account)
+        if not srv:
+            return []
+        q = f"'{folder_id}' in parents and trashed = false"
+        files, page_token = [], None
+        while True:
+            res = srv.files().list(
+                q=q, fields="nextPageToken, files(id, name, mimeType, size, webViewLink)",
+                pageSize=200, orderBy="folder,name_natural", pageToken=page_token,
+                supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ).execute()
+            files.extend(res.get("files", []))
+            page_token = res.get("nextPageToken")
+            if not page_token or len(files) >= max_total:
+                break
+        return files[:max_total]
     return _with_retry(once)
 
 def download_file_content(file_id, dest_path, task_id=None, mime_type=None, progress_cb=None, account=None):
@@ -860,39 +707,19 @@ def download_file_content(file_id, dest_path, task_id=None, mime_type=None, prog
             except OSError:
                 pass
             from . import engine as _eng
-            _aria_saw_prog = [False]
-            _aria_stop = threading.Event()
-            if progress_cb:
-                # Fallback poller in case aria2c buffers summary output on a non-TTY pipe
-                def _poll_part():
-                    while not _aria_stop.wait(2.0):
-                        if _aria_saw_prog[0]:
-                            return
-                        if task_id and state.is_cancelled(task_id):
-                            return
+            for line in iter(proc.stdout.readline, ""):
+                if task_id and state.is_cancelled(task_id):
+                    proc.terminate()
+                    raise state.CancelledError("cancelled by user")
+                if progress_cb:
+                    m = _eng.ARIA2_PROGRESS_RE.search(line)
+                    if m:
                         try:
-                            if os.path.exists(partial):
-                                progress_cb(os.path.getsize(partial), 0)
+                            done_b = int(_eng._parse_aria2_size(m.group(1)))
+                            tot_b = int(_eng._parse_aria2_size(m.group(2)))
+                            progress_cb(done_b, tot_b)
                         except Exception:
                             pass
-                threading.Thread(target=_poll_part, daemon=True, name="az-drv-dlmon").start()
-            try:
-                for line in iter(proc.stdout.readline, ""):
-                    if task_id and state.is_cancelled(task_id):
-                        proc.terminate()
-                        raise state.CancelledError("cancelled by user")
-                    if progress_cb:
-                        m = _eng.ARIA2_PROGRESS_RE.search(line)
-                        if m:
-                            try:
-                                done_b = int(_eng._parse_aria2_size(m.group(1)))
-                                tot_b = int(_eng._parse_aria2_size(m.group(2)))
-                                _aria_saw_prog[0] = True
-                                progress_cb(done_b, tot_b)
-                            except Exception:
-                                pass
-            finally:
-                _aria_stop.set()
             proc.wait()
             if task_id and state.is_cancelled(task_id):
                 raise state.CancelledError("cancelled by user")

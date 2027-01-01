@@ -93,84 +93,6 @@ def split_size_arg(text):
     clean = (text[:m.start()] + " " + text[m.end():]).strip()
     return clean, mb * 1024 * 1024
 
-
-# ── Global Action Flags (supported across ALL commands) ───────────────────
-#   -z / --zip                pack downloaded output into one .zip archive
-#   -e / --unzip / --extract  extract downloaded archive(s) before delivery
-#   -p <pass> / --password    archive password (supports quotes: -p "my pass")
-#   -s <size>                 per-job Telegram split size (e.g. -s 500m, -s 1.5g)
-#   -f <sel> / --format <sel> raw yt-dlp format selector
-_PASS_ARG_RE = re.compile(r"(?:^|\s)(?:-p|--password)(?:\s+|=)(\"[^\"]+\"|'[^']+'|\S+)", re.I)
-_ZIP_FLAG_RE = re.compile(r"(?:^|\s)(?:-z|--zip)(?=\s|$)", re.I)
-_UNZIP_FLAG_RE = re.compile(r"(?:^|\s)(?:-e|--unzip|--extract)(?=\s|$)", re.I)
-_YTDLP_FMT_ANY_RE = re.compile(r"(?:^|\s)(?:-f|--format)(?:\s+|=)(\"[^\"]+\"|'[^']+'|\S+)", re.I)
-
-
-def extract_global_flags(raw):
-    """Parse global action flags from any command payload BEFORE parse_payload().
-    Masks URLs first so query params or fragments inside links are never touched.
-    Returns (clean_text, flags_dict) where flags_dict has:
-      zip: bool, unzip: bool, password: str|None, split_bytes: int|None,
-      format_selector: str|None, extra_args: list[str]
-    """
-    text, extra_args = split_dash_args(raw or "")
-    flags = {
-        "zip": False,
-        "unzip": False,
-        "password": None,
-        "split_bytes": None,
-        "format_selector": None,
-        "extra_args": extra_args,
-    }
-    if not text:
-        return "", flags
-
-    # Mask URLs/magnets with same-length placeholders so regexes only touch CLI flags
-    url_spans = []
-    def _mask(m):
-        idx = len(url_spans)
-        url_spans.append(m.group(0))
-        return f"__AZURL_{idx}__"
-
-    masked = re.sub(r"(?:magnet:\?xt=urn:btih:[A-Za-z0-9]\S*|https?://\S+)", _mask, text)
-
-    # 1. -f / --format
-    fm = _YTDLP_FMT_ANY_RE.search(masked)
-    if fm:
-        sel = fm.group(1).strip('"').strip("'").strip()
-        if sel and len(sel) <= 256:
-            flags["format_selector"] = sel
-            masked = (masked[:fm.start()] + " " + masked[fm.end():]).strip()
-
-    # 2. -p / --password
-    pm = _PASS_ARG_RE.search(masked)
-    if pm:
-        pw = pm.group(1).strip('"').strip("'")
-        flags["password"] = pw
-        masked = (masked[:pm.start()] + " " + masked[pm.end():]).strip()
-
-    # 3. -s <size>
-    masked, sb = split_size_arg(masked)
-    flags["split_bytes"] = sb
-
-    # 4. -z / --zip
-    if _ZIP_FLAG_RE.search(masked):
-        flags["zip"] = True
-        masked = _ZIP_FLAG_RE.sub(" ", masked).strip()
-
-    # 5. -e / --unzip / --extract
-    if _UNZIP_FLAG_RE.search(masked):
-        flags["unzip"] = True
-        masked = _UNZIP_FLAG_RE.sub(" ", masked).strip()
-
-    # Restore URLs
-    def _unmask(m):
-        return url_spans[int(m.group(1))]
-    clean = re.sub(r"__AZURL_(\d+)__", _unmask, masked)
-    clean = re.sub(r"\s{2,}", " ", clean).strip()
-    return clean, flags
-
-
 def cancel_kb(task_id):
     return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop", callback_data=f"cancel:{task_id}")]])
 
@@ -624,11 +546,6 @@ _MAGIC_SNIFFERS = (
     (lambda h: h[:4] == b"RIFF" and h[8:12] == b"WEBP", "webp"),
     (lambda h: h[:4] == b"%PDF", "pdf"),
     (lambda h: h[:4] == b"PK\x03\x04", "zip"),
-    (lambda h: h[:7] == b"Rar!\x1a\x07\x00" or h[:8] == b"Rar!\x1a\x07\x01\x00", "rar"),
-    (lambda h: h[:6] == b"7z\xbc\xaf\x27\x1c", "7z"),
-    (lambda h: h[:6] == b"\xfd7zXZ\x00", "xz"),
-    (lambda h: h[:3] == b"BZh", "bz2"),
-    (lambda h: h[:4] == b"\x28\xb5\x2f\xfd", "zst"),
     (lambda h: h[:3] == b"ID3" or (len(h) > 1 and h[0] == 0xFF and h[1] & 0xE0 == 0xE0), "mp3"),
     (lambda h: h[:2] == b"\x1f\x8b", "gz"),
     # MPEG-TS: 0x47 sync byte, repeating every 188 bytes — common for raw
@@ -722,62 +639,15 @@ def split_dash_args(text):
     return head, extra
 
 
-def zip_files(file_list, out, base_dir=None, progress_cb=None, cancelled=None):
-    """Stream-zip `file_list` into `out` in 4MB chunks, reporting live byte
-    progress via progress_cb(done_bytes, total_bytes, current_name) and
-    honoring cancellation between chunks."""
-    entries = []
-    total_bytes = 0
-    out_real = os.path.realpath(out)
-    for fp in file_list:
-        if not fp or not os.path.isfile(fp):
-            continue
-        if os.path.realpath(fp) == out_real:
-            continue
-        try:
-            sz = os.path.getsize(fp)
-        except OSError:
-            continue
-        arcname = os.path.relpath(fp, base_dir) if base_dir else os.path.basename(fp)
-        entries.append((fp, arcname, sz))
-        total_bytes += sz
-
-    done_bytes = 0
-    if progress_cb and entries:
-        progress_cb(0, total_bytes, entries[0][1])
-
+def zip_dir(src, out):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-        for fp, arcname, _sz in entries:
-            if cancelled and cancelled():
-                from . import state as _st
-                raise _st.CancelledError("zipping cancelled by user")
-            zinfo = zipfile.ZipInfo.from_file(fp, arcname)
-            zinfo.compress_type = zipfile.ZIP_DEFLATED
-            with open(fp, "rb") as src_fh, zf.open(zinfo, "w", force_zip64=True) as dst_fh:
-                while True:
-                    if cancelled and cancelled():
-                        from . import state as _st
-                        raise _st.CancelledError("zipping cancelled by user")
-                    chunk = src_fh.read(4 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    dst_fh.write(chunk)
-                    done_bytes += len(chunk)
-                    if progress_cb:
-                        progress_cb(done_bytes, total_bytes, os.path.basename(arcname))
-    if progress_cb and total_bytes > 0:
-        progress_cb(total_bytes, total_bytes, os.path.basename(out))
+        for root, _, files in os.walk(src):
+            for f in files:
+                fp = os.path.join(root, f)
+                if fp == out:
+                    continue
+                zf.write(fp, os.path.relpath(fp, src))
     return out
-
-
-def zip_dir(src, out, progress_cb=None, cancelled=None):
-    all_files = []
-    for root, _, files in os.walk(src):
-        for f in sorted(files):
-            fp = os.path.join(root, f)
-            if fp != out:
-                all_files.append(fp)
-    return zip_files(all_files, out, base_dir=src, progress_cb=progress_cb, cancelled=cancelled)
 
 # Streaming granularity for iter_split_parts: pieces are read/written in
 # 8MB slices so RAM stays flat no matter how big the part (the old

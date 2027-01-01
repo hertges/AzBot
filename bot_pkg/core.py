@@ -199,7 +199,7 @@ def start():
                    handlers_instagram, handlers_drive, handlers_zip,
                    handlers_driveauth, handlers_pixeldrain, handlers_uploadam,
                    handlers_directdownload, ig_webhook, ig_token, handlers_seedr,
-                   handlers_fallback)  # noqa: F401
+                   proxy_mgr, handlers_fallback)  # noqa: F401
     # handlers_fallback MUST be imported last: it owns the catch-all
     # `^/\w+` "unknown command" reply, and Pyrogram stops at the first
     # matching handler in a group. Imported before the plugins, it ate
@@ -248,9 +248,7 @@ def start():
                 BotCommand("yt", "YouTube/site link with a quality picker"),
                 BotCommand("torrent", "Magnet / .torrent → Seedr or aria2c"),
                 BotCommand("seedr", "Browse & manage Seedr cloud files"),
-                BotCommand("gallery", "gallery-dl: art/photo/host sites → chat"),
-                BotCommand("galleryu", "gallery-dl + unzip archives → chat"),
-                BotCommand("galleryum", "gallery-dl + unzip archives → Drive"),
+                BotCommand("gallery", "gallery-dl: art/photo sites → chat"),
                 BotCommand("clone", "wget mirror a website → chat"),
                 BotCommand("ig", "Instagram profile/post/stories picker"),
                 BotCommand("igm", "Instagram archive → Drive"),

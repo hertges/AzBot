@@ -32,7 +32,7 @@ import requests
 
 from . import config, state, log, ig_token
 from .core import app
-from .utils import esc, fmtsz, new_task_id, throttled_edit, cancel_kb
+from .utils import esc, fmtsz, new_task_id, throttled_edit, cancel_kb, trim_url_tail
 
 logger = log.get(__name__)
 
@@ -48,8 +48,10 @@ KINDS = [
     ("highlight", re.compile(r"instagram\.com/stories/highlights/(\d+)")),
     ("story",     re.compile(r"instagram\.com/stories/([A-Za-z0-9._]+)/(\d+)")),
     ("live",      re.compile(r"instagram\.com/live/(\d+)")),
-    ("reel",      re.compile(r"instagram\.com/(?:reel|reels)/([A-Za-z0-9_-]+)")),
+    ("reel",      re.compile(r"instagram\.com/(?:[A-Za-z0-9._]+/)?(?:reel|reels)/([A-Za-z0-9_-]+)")),
+    ("reel",      re.compile(r"instagram\.com/share/(?:reel|reels)/([A-Za-z0-9_-]+)")),
     ("post",      re.compile(r"instagram\.com/(?:[A-Za-z0-9._]+/)?(?:p|tv)/([A-Za-z0-9_-]+)")),
+    ("post",      re.compile(r"instagram\.com/share/(?:p/)?([A-Za-z0-9_-]+)")),
 ]
 
 LABEL = {
@@ -74,7 +76,8 @@ NEEDS_COOKIE = {"story", "highlight"}
 
 def classify(text):
     """('kind', url) for a DM body, or (None, None) when there's no IG link."""
-    for url in config.URL_RE.findall(text or ""):
+    for raw_url in config.URL_RE.findall(text or ""):
+        url = trim_url_tail(raw_url)
         for kind, rx in KINDS:
             if rx.search(url):
                 return kind, url
@@ -99,6 +102,16 @@ def _save(d):
             json.dump(d, f, indent=1)
         os.replace(tmp, STORE)
         os.chmod(STORE, 0o600)
+        if os.path.dirname(os.path.abspath(STORE)) == os.path.abspath(config.DATA_DIR):
+            try:
+                from . import datastore
+                threading.Thread(
+                    target=datastore.push_datafile,
+                    args=(STORE, "ig_dm.json"),
+                    daemon=True,
+                ).start()
+            except Exception:
+                pass
     except Exception as e:
         logger.warning(f"ig_dm: couldn't save links: {e}")
 
@@ -176,11 +189,31 @@ LINK_HINT = ("Send /directdownload in Telegram first, then send me the code it "
              "to deliver to.")
 
 
+_seen_mids = {}
+_mid_lock = threading.Lock()
+
+
+def _is_dup_mid(mid):
+    if not mid:
+        return False
+    now = time.time()
+    with _mid_lock:
+        if len(_seen_mids) > 500:
+            for k in [k for k, ts in _seen_mids.items() if now - ts > 600]:
+                _seen_mids.pop(k, None)
+        if mid in _seen_mids and now - _seen_mids[mid] < 600:
+            return True
+        _seen_mids[mid] = now
+        return False
+
+
 def handle_event(entry):
     """One webhook `messaging` event. Returns a short status string for the log."""
     msg = entry.get("message") or {}
     if msg.get("is_echo") or msg.get("is_deleted") or msg.get("is_unsupported"):
         return "ignored: echo/deleted/unsupported"
+    if _is_dup_mid(msg.get("mid")):
+        return "ignored: duplicate mid"
     igsid = (entry.get("sender") or {}).get("id")
     if not igsid:
         return "ignored: no sender"
@@ -239,7 +272,7 @@ def handle_event(entry):
         send_ig_message(igsid, "That Telegram account isn't allowed to use this bot.")
         return "chat not authorized"
 
-    if kind in NEEDS_COOKIE and not state.has_cookies(chat_id):
+    if kind in NEEDS_COOKIE and not state.has_cookies(chat_id, url="https://www.instagram.com/"):
         send_ig_message(igsid, "⏳ Stories and highlights need a logged-in Instagram "
                                "session. In Telegram run /cookie and add one, then resend.")
         return "needs cookie"
@@ -268,15 +301,12 @@ def handle_event(entry):
 def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
     """Download one link with gallery-dl, upload whatever lands, summarise."""
     from .dispatcher import LiveDispatcher
-    from .handlers_instagram import GDL_TUNING_ARGS, gdl_subprocess_env  # lazy: avoids import cycle
+    from .handlers_instagram import build_gdl_args, gdl_subprocess_env
 
     task_dir = os.path.join(config.DOWNLOAD_DIR, task_id)
     os.makedirs(task_dir, exist_ok=True)
     disp = None
-    # Per-job temp cookie file (system temp, 0o600) via ExitStack — never
-    # the master profile (gallery-dl writes back), never in task_dir.
-    # MLTB-style direct cookie path (gallery-dl runs with cookies-update=false)
-    cookie = state.resolve_cookie_path(chat_id, url=url)
+    cookie = state.resolve_cookie_path(chat_id, url="https://www.instagram.com/")
     try:
         # Shared-media attachments (in-app share button) arrive as signed
         # CDN URLs (scontent-*.cdninstagram.com / lookaside.fbsbx.com /
@@ -302,20 +332,52 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
                 logger.warning(f"[{task_id}] CDN attachment direct download failed: {e}")
                 tail.append(f"direct download failed: {e}")
         else:
-            args = ["gallery-dl", "--dest", task_dir] + GDL_TUNING_ARGS
-            if cookie:
-                args += ["--cookies", cookie, "-o", "extractor.cookies-update=false"]
-            args.append(url)
+            args = build_gdl_args(task_dir, url, cookie_file=cookie, is_ig=True)
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     universal_newlines=True, bufsize=1, start_new_session=True,
-                                    env=gdl_subprocess_env())
+                                    env=gdl_subprocess_env("ig"))
             state.attach_proc(task_id, proc)
+            last_act = [time.time()]
+            stalled = threading.Event()
+            def _wd(p=proc, la=last_act, st=stalled):
+                while p.poll() is None:
+                    if state.is_cancelled(task_id):
+                        return
+                    if time.time() - la[0] > config.STALL_TIMEOUT_S:
+                        st.set()
+                        try:
+                            p.terminate()
+                            p.wait(timeout=5)
+                        except Exception:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+                        return
+                    time.sleep(5)
+            threading.Thread(target=_wd, daemon=True).start()
             for line in iter(proc.stdout.readline, ""):
+                last_act[0] = time.time()
                 if state.is_cancelled(task_id):
                     break
                 tail.append(line.rstrip())
                 tail = tail[-15:]
             proc.wait()
+            if stalled.is_set():
+                tail.append("timed out / stalled")
+            # yt-dlp (+curl_cffi chrome impersonation) fallback for blocked IG posts/reels
+            has_files = any(
+                os.path.getsize(os.path.join(r, f)) > 0 and not f.endswith((".part", ".aria2"))
+                for r, _, fs in os.walk(task_dir) for f in fs
+            )
+            if not has_files and not state.is_cancelled(task_id) and kind in ("post", "reel"):
+                lt = " ".join(tail).lower()
+                if any(k in lt for k in ("403", "cloudflare", "challenge", "ddos", "429", "httperror")):
+                    try:
+                        from . import engine as _engine
+                        _engine.download(url, chat_id, msg_id, task_id, client, task_dir, impersonate="chrome")
+                    except Exception as _fe:
+                        tail.append(f"yt-dlp fallback failed: {_fe}")
 
         if state.is_cancelled(task_id):
             disp.stop()
@@ -339,8 +401,7 @@ def run_dm_job(client, chat_id, msg_id, kind, url, task_id):
             return throttled_edit(client, chat_id, msg_id,
                                   f"❌ {LABEL.get(kind, '📷')} failed: {esc(why)}", force=True)
 
-        total = sum(os.path.getsize(os.path.join(r, f))
-                    for r, _, fs in os.walk(task_dir) for f in fs) if os.path.isdir(task_dir) else 0
+        total = getattr(disp, "bytes_sent", 0)
         lines = [f"✅ <b>{LABEL.get(kind, '📷')} delivered</b>",
                  f"📥 <code>{sent}</code> file(s)"
                  + (f" • 📦 {fmtsz(total)}" if total else "")]

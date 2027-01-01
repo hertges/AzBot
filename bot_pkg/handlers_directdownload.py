@@ -19,7 +19,7 @@ from . import config, state, log, ig_token
 from .core import app
 from .ig_dm import FEATURES, LABEL, issue_code, unlink
 from .handlers_core import Authorized, AdminOnly
-from .utils import esc, guarded, safe_edit
+from .utils import esc, guarded, safe_edit, safe_answer
 
 logger = log.get(__name__)
 
@@ -28,7 +28,7 @@ def _status_text(chat_id):
     from .ig_dm import _load
     d = _load()
     mine = [k for k, v in (d.get("links") or {}).items() if v.get("chat_id") == chat_id]
-    if not config.IG_WEBHOOK_PORT or not config.IG_PAGE_TOKEN:
+    if not config.IG_WEBHOOK_PORT or not ig_token.token():
         head = ("⚙️ <b>Instagram DM downloads — not configured</b>\n\n"
                 "The admin needs to set <code>IG_APP_SECRET</code>, "
                 "<code>IG_PAGE_TOKEN</code>, <code>IG_ACCOUNT_ID</code>, "
@@ -77,17 +77,21 @@ def _kb(chat_id):
     return InlineKeyboardMarkup(rows)
 
 
+def _send_directdownload(message):
+    message.reply_text(_status_text(message.chat.id), reply_markup=_kb(message.chat.id),
+                       disable_web_page_preview=True)
+
+
 @app.on_message(filters.command(["directdownload", "ddownload"]) & Authorized)
 @guarded
 def cmd_directdownload(client, message):
-    message.reply_text(_status_text(message.chat.id), reply_markup=_kb(message.chat.id),
-                       disable_web_page_preview=True)
+    _send_directdownload(message)
 
 
 @app.on_message(filters.command(["gdmlinks"]) & Authorized)
 @guarded
 def cmd_gdmlinks(client, message):
-    cmd_directdownload(client, message)
+    _send_directdownload(message)
 
 
 @app.on_message(filters.command("igtoken") & AdminOnly)
@@ -134,6 +138,12 @@ def cmd_igtoken(client, message):
     # wall with no countdown ever shown. A forced refresh exchanges it for
     # a fresh long-lived token WITH a known expiry.
     ok2, why = ig_token.refresh(force=True) if "graph.instagram.com" in config.IG_API_HOST else (False, "")
+    try:
+        from . import ig_webhook
+        ig_token.start()
+        ig_webhook.start()
+    except Exception as e:
+        logger.warning(f"/igtoken: webhook/watchdog start skipped: {e}")
     tail = f"\n🔄 Auto-refresh available: {esc(why)}" if why else ""
     message.reply_text(f"✅ Token saved and verified ({esc(info)}). "
                        f"Instagram DMs will work again.{tail}\n"
@@ -147,10 +157,11 @@ def cb_igdm(client, cq):
     chat_id = cq.message.chat.id
 
     if action == "connect":
-        if not config.IG_WEBHOOK_PORT or not config.IG_PAGE_TOKEN:
-            return cq.answer("Not configured — ask the admin to set the IG_* vars.", show_alert=True)
+        if not config.IG_WEBHOOK_PORT or not ig_token.token():
+            return safe_answer(cq, "Not configured — ask the admin to set the IG_* vars (or /igtoken).", show_alert=True)
         code = issue_code(chat_id)
-        safe_edit(cq, textwrap.dedent(f"""\
+        safe_answer(cq, "Code created")
+        return safe_edit(app, chat_id, cq.message.id, textwrap.dedent(f"""\
             🔗 <b>Connect your Instagram</b>
 
             Send this code as a DM to the bot's Instagram account:
@@ -164,13 +175,12 @@ def cb_igdm(client, cq):
             tells it which Telegram chat to deliver to.</i>"""),
                   reply_markup=InlineKeyboardMarkup(
                       [[InlineKeyboardButton("⬅️ Back", callback_data="igdm:refresh")]]))
-        return cq.answer("Code created")
 
     if action == "unlink":
         n = unlink(chat_id)
-        cq.answer(f"Disconnected {n} account(s).", show_alert=True)
+        safe_answer(cq, f"Disconnected {n} account(s).", show_alert=True)
     else:
-        cq.answer()
+        safe_answer(cq)
 
-    safe_edit(cq, _status_text(chat_id), reply_markup=_kb(chat_id),
+    safe_edit(app, chat_id, cq.message.id, _status_text(chat_id), reply_markup=_kb(chat_id),
               disable_web_page_preview=True)
